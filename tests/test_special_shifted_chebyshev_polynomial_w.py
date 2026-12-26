@@ -2,6 +2,9 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.special_shifted_chebyshev_polynomial_w import (
+    special_shifted_chebyshev_polynomial_w,
+)
 
 from . import accuracy_utils as utils
 

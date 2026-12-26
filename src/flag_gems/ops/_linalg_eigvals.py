@@ -16,6 +16,7 @@
 import logging
 
 import torch
+import triton
 
 from flag_gems import runtime
 

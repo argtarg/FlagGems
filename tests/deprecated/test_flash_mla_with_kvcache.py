@@ -40,6 +40,10 @@ except ImportError:
 
 import flag_gems
 from flag_gems import flash_mla_with_kvcache as triton_flash_mla
+from flag_gems.deprecated.flash_mla_with_kvcache import (
+    FlashMLASchedMeta,
+    get_mla_metadata as triton_get_mla_metadata,
+)
 
 from .. import conftest as cfg
 
