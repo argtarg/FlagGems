@@ -52,37 +52,67 @@ def _upsample_nearest_exact2d_backward_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    nc_start = tl.program_id(1)
-    num_nc = tl.num_programs(1)
-    # Each thread handles one output position
-    # Total output positions = OH * OW
-    idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    stride = tl.num_programs(0)
 
-    # Filter valid indices
-    mask = idx < (OH * OW)
+    in_per_nc = IH * IW
+    tiles_per_nc = (in_per_nc + BLOCK_SIZE - 1) // BLOCK_SIZE
+    total_tiles = tiles_per_nc * NC
 
-    # Compute oh, ow from linear index
-    ow = idx % OW
-    oh = idx // OW
+    for tile in tl.range(pid, total_tiles, stride):
+        nc = tile // tiles_per_nc
+        tile_in_nc = tile % tiles_per_nc
 
-    # Compute corresponding input indices
-    ih = (oh * reciprocal_scale_h).to(tl.int32)
-    iw = (ow * reciprocal_scale_w).to(tl.int32)
+        offs = tile_in_nc * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < in_per_nc
+        iw = offs % IW
+        ih = offs // IW
 
-    # Clamp to valid range
-    ih = tl.minimum(ih, IH - 1)
-    iw = tl.minimum(iw, IW - 1)
+        # Preimage range per dim: first/last output position mapping here.
+        # The output_size path is exact integer arithmetic; the explicit-scale
+        # path follows the forward kernel's float reciprocal convention.
+        if USE_SCALES_H:
+            oh0 = tl.ceil(ih.to(tl.float32) * scale_h).to(tl.int32)
+            oh1 = tl.ceil((ih + 1).to(tl.float32) * scale_h).to(tl.int32)
+        else:
+            oh0 = (ih * OH + IH - 1) // IH
+            oh1 = ((ih + 1) * OH + IH - 1) // IH
+        if USE_SCALES_W:
+            ow0 = tl.ceil(iw.to(tl.float32) * scale_w).to(tl.int32)
+            ow1 = tl.ceil((iw + 1).to(tl.float32) * scale_w).to(tl.int32)
+        else:
+            ow0 = (iw * OW + IW - 1) // IW
+            ow1 = ((iw + 1) * OW + IW - 1) // IW
+        oh1 = tl.minimum(oh1, OH)
+        ow1 = tl.minimum(ow1, OW)
 
-    for nc_pid in range(nc_start, NC, num_nc):
-        # Compute offsets
-        # For output: (nc, oh, ow) -> linear
-        # For input: (nc, ih, iw) -> linear
-        offset_o = (nc_pid * OH + oh) * OW + ow
-        offset_i = (nc_pid * IH + ih) * IW + iw
+        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        base_out = nc * OH * OW
+        for kh in tl.static_range(CAND_H):
+            oh = oh0 + kh
+            ok_h = oh < oh1
+            oh_s = tl.where(ok_h, oh, 0)
+            for kw in tl.static_range(CAND_W):
+                ow = ow0 + kw
+                ok = ok_h & (ow < ow1) & mask
+                ow_s = tl.where(ok, ow, 0)
+                offset_o = base_out + oh_s * OW + ow_s
+                grad = tl.load(grad_output_ptr + offset_o, mask=ok, other=0.0)
+                acc += grad.to(tl.float32)
 
-        # Load gradient and accumulate
-        grad = tl.load(grad_output_ptr + offset_o, mask=mask)
-        tl.atomic_add(grad_input_ptr + offset_i, grad, mask=mask)
+        offset_i = nc * in_per_nc + offs
+        tl.store(
+            grad_input_ptr + offset_i,
+            acc.to(grad_input_ptr.type.element_ty),
+            mask=mask,
+        )
+
+
+def _preimage_candidates(in_size: int, out_size: int) -> int:
+    """Upper bound on the number of outputs mapping to one input index."""
+    if in_size <= 0 or out_size <= 0:
+        return 1
+    ratio = max(out_size / in_size, 1.0)
+    return int(math.ceil(ratio)) + 1
 
 
 def _upsample_nearest_exact2d_backward(
@@ -132,13 +162,12 @@ def _upsample_nearest_exact2d_backward(
     else:
         cand_w = _preimage_candidates(IW, OW)
 
-    # Grid: each (n,c) pair is a separate block in Y dimension
-    # Each thread in X dimension handles one output position
-    NC = N * C
-    BLOCK = 128
-    grid_x = triton.cdiv(OH * OW, BLOCK)
-    grid_y = min(NC, max(1, MAX_GRID_SIZES //grid_x))
-    grid = (grid_x, grid_y)
+    BLOCK = 256
+    in_per_nc = IH * IW
+    total_tiles = triton.cdiv(in_per_nc, BLOCK) * N * C
+    # grid.x is capped at 65535 by several backends (including Enflame GCU);
+    # the kernel grid-strides from there.
+    grid = (min(total_tiles, 65535),)
 
     with torch_device_fn.device(grad_output.device):
         _upsample_nearest_exact2d_backward_kernel[grid](

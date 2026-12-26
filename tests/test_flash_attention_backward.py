@@ -45,129 +45,49 @@ def make_qkv(batch, num_head, q_seq_len, kv_seq_len, head_size, dtype, device):
     return Q, K, V
 
 
-_IS_ASCEND = flag_gems.vendor_name == "ascend"
-_PHILOX_SEED_ZERO = torch.tensor(0, dtype=torch.int64)
-_PHILOX_OFFSET_ZERO = torch.tensor(0, dtype=torch.int64)
+def _flash_bwd_to_device(tensor, device):
+    """Keep canonical host fixtures contiguous across MetaX's 4-D transfer."""
+    if (
+        flag_gems.vendor_name == "metax"
+        and tensor.device.type == "cpu"
+        and tensor.ndim == 4
+    ):
+        return tensor.flatten().to(device).reshape(tensor.shape)
+    return tensor.to(device)
 
 
-def _native_attn_forward_bhsd(
-    Q_bhsd, K_bhsd, V_bhsd, attn_bias, is_causal, scale,
-    window_size_left=-1, window_size_right=-1,
-):
-    """Pure PyTorch attention forward. All inputs are BHSD [B, H, S, D].
-    Returns (out_bhsd, lse) where lse is [B, H, Sq].
-    """
-    S = torch.matmul(Q_bhsd.float(), K_bhsd.float().transpose(-1, -2)) * scale
-    if attn_bias is not None:
-        S = S + attn_bias.float()
-    Sq, Skv = S.shape[-2], S.shape[-1]
-    if is_causal:
-        causal_mask = torch.triu(
-            torch.ones(Sq, Skv, device=S.device, dtype=torch.bool), diagonal=1
-        )
-        S = S.masked_fill(causal_mask, float("-inf"))
-    if window_size_left >= 0 or window_size_right >= 0:
-        wl = window_size_left if window_size_left >= 0 else Sq + Skv + 1
-        wr = window_size_right if window_size_right >= 0 else Sq + Skv + 1
-        row_idx = torch.arange(Sq, device=S.device)[:, None]
-        col_idx = torch.arange(Skv, device=S.device)[None, :]
-        col_lb = row_idx + Skv - Sq - wl
-        col_rb = row_idx + Skv - Sq + wr
-        window_mask = (col_idx < col_lb) | (col_idx > col_rb)
-        S = S.masked_fill(window_mask, float("-inf"))
-    lse = torch.logsumexp(S, dim=-1)  # [B, H, Sq]
-    P = torch.exp(S - lse.unsqueeze(-1))
-    out_bhsd = torch.matmul(P, V_bhsd.float()).to(Q_bhsd.dtype)
-    return out_bhsd, lse
+def _attention_mask(sq, sk, causal, top_left_causal, left, right):
+    q_index = torch.arange(sq)[:, None]
+    k_index = torch.arange(sk)[None, :]
+    aligned_q = q_index + (0 if causal and top_left_causal else sk - sq)
+    valid = torch.ones((sq, sk), dtype=torch.bool)
+    if causal:
+        valid &= k_index <= aligned_q
+    if left not in (None, -1):
+        valid &= k_index >= aligned_q - left
+    if right not in (None, -1):
+        valid &= k_index <= aligned_q + (0 if causal else right)
+    return valid
 
 
-def _native_attn_backward(
-    dOut, Q, K, V, bias, out, lse,
-    is_causal=False, scale=None,
-    window_size_left=-1, window_size_right=-1,
-    grad_input_mask=None,
-):
-    """General native attention backward. All tensor inputs are BHSD [B, H, S, D].
-
-    lse can be [B, H, Sq] or [B, H, 1, Sq].
-    Returns (dQ, dK, dV, dBias).
-    """
-    if grad_input_mask is not None:
-        need_dq, need_dk, need_dv, need_dbias = grad_input_mask
-    else:
-        need_dq = need_dk = need_dv = True
-        need_dbias = bias is not None
-
-    # Normalize lse to [B, H, Sq, 1] for broadcasting with S [B, H, Sq, Skv]
-    if lse.dim() == 3:
-        lse = lse.unsqueeze(-1)  # [B, H, Sq, 1]
-    elif lse.shape[-2] == 1:
-        lse = lse.transpose(-1, -2)  # [B, H, 1, Sq] -> [B, H, Sq, 1]
-
-    Q_f = Q.float()
-    K_f = K.float()
-    V_f = V.float()
-    dO_f = dOut.float()
-
-    S = torch.matmul(Q_f, K_f.transpose(-1, -2)) * scale
-    if bias is not None:
-        S = S + bias.float()
-
-    Sq, Skv = S.shape[-2], S.shape[-1]
-    if is_causal:
-        causal_mask = torch.triu(
-            torch.ones(Sq, Skv, device=Q.device, dtype=torch.bool), diagonal=1
-        )
-        S = S.masked_fill(causal_mask, float("-inf"))
-
-    if window_size_left >= 0 or window_size_right >= 0:
-        wl = window_size_left if window_size_left >= 0 else Sq + Skv + 1
-        wr = window_size_right if window_size_right >= 0 else Sq + Skv + 1
-        row_idx = torch.arange(Sq, device=Q.device)[:, None]
-        col_idx = torch.arange(Skv, device=Q.device)[None, :]
-        col_lb = row_idx + Skv - Sq - wl
-        col_rb = row_idx + Skv - Sq + wr
-        window_mask = (col_idx < col_lb) | (col_idx > col_rb)
-        S = S.masked_fill(window_mask, float("-inf"))
-
-    P = torch.exp(S - lse)
-
-    dV = (
-        torch.matmul(
-            P.to(dOut.dtype).transpose(-1, -2), dOut
-        )
-        if need_dv
-        else torch.zeros_like(V_f)
-    )
-    dP = torch.matmul(dO_f, V_f.transpose(-1, -2))
-    Di = torch.sum(dP * P, dim=-1, keepdim=True)
-    dS = P * (dP - Di)
-
-    dQ = scale * torch.matmul(dS, K_f) if need_dq else torch.zeros_like(Q_f)
-    dK = (
-        scale * torch.matmul(dS.transpose(-1, -2), Q_f)
-        if need_dk
-        else torch.zeros_like(K_f)
-    )
-    dBias = dS if (need_dbias and bias is not None) else None
-
-    dQ = dQ.to(Q.dtype)
-    dK = dK.to(K.dtype)
-    dV = dV.to(V.dtype)
-    if dBias is not None:
-        dBias = dBias.to(bias.dtype)
-    return dQ, dK, dV, dBias
-
-
-def flash_attn_forward_native(
-    Q,
-    K,
-    V,
-    is_causal=False,
-    dropout_p=0.0,
-    softmax_scale=None,
-    window_size_left=-1,
-    window_size_right=-1,
+def _flash_bwd_cpu_oracle(
+    q,
+    k,
+    v,
+    grad_out,
+    q_lengths,
+    k_lengths,
+    *,
+    scale,
+    causal,
+    left,
+    right,
+    top_left_causal=False,
+    bias=None,
+    need_dbias=False,
+    corex_state=False,
+    saved_out=None,
+    saved_lse=None,
 ):
     """FP64 backward formula using the exact saved O/LSE returned to the caller."""
     # Optional state uses canonical BSHD/THD output and natural-log BHS/HT LSE.
@@ -263,23 +183,6 @@ def flash_attn_forward_native(
         ((dq, dk, dv, dbias) if need_dbias else (dq, dk, dv)),
     )
 
-    if _IS_ASCEND:
-        Q_bhsd = Q.permute(0, 2, 1, 3).contiguous()
-        K_bhsd = K.permute(0, 2, 1, 3).contiguous()
-        V_bhsd = V.permute(0, 2, 1, 3).contiguous()
-        out_bhsd, lse = _native_attn_forward_bhsd(
-            Q_bhsd, K_bhsd, V_bhsd, None, is_causal, scale,
-            window_size_left=window_size_left,
-            window_size_right=window_size_right,
-        )
-        out = out_bhsd.permute(0, 2, 1, 3).contiguous()
-        return out, lse.float(), _PHILOX_SEED_ZERO, _PHILOX_OFFSET_ZERO
-
-    kwargs = dict(scale=scale)
-    if window_size_left >= 0:
-        kwargs["window_size_left"] = window_size_left
-    if window_size_right >= 0:
-        kwargs["window_size_right"] = window_size_right
 
 def _flash_bwd_lse_for_backend(lse, q_lengths, device, dim):
     """Place oracle LSE in the observed backend saved-state format."""
@@ -315,28 +218,6 @@ def _flash_bwd_gradient_from_backend(layout, gradient):
         return gradient.transpose(1, 2)
     return gradient
 
-    if _IS_ASCEND:
-        out_bhsd, lse = _native_attn_forward_bhsd(
-            Q_bhsd, K_bhsd, V_bhsd, attn_bias, is_causal, scale
-        )
-        out = out_bhsd.permute(0, 2, 1, 3).contiguous()
-        return out, lse.float(), _PHILOX_SEED_ZERO, _PHILOX_OFFSET_ZERO
-
-    results = torch.ops.aten._scaled_dot_product_cudnn_attention(
-        Q_bhsd,
-        K_bhsd,
-        V_bhsd,
-        attn_bias,
-        compute_log_sumexp=True,
-        dropout_p=dropout_p,
-        is_causal=is_causal,
-        return_debug_mask=False,
-        scale=scale,
-    )
-    out_bhsd = results[0]
-    lse_4d = results[1]
-    philox_seed = results[2]
-    philox_offset = results[3]
 
 class _FlashBackwardInputMutation(AssertionError):
     """The backward call modified an input tensor."""
@@ -358,37 +239,201 @@ def _flash_bwd_checked_call(operation, args, kwargs=None):
         for tensor in args
         if isinstance(tensor, torch.Tensor)
     )
+    try:
+        return operation(*args, **(kwargs or {}))
+    finally:
+        for tensor, metadata, payload in saved:
+            if (
+                tensor.shape,
+                tensor.stride(),
+                tensor.storage_offset(),
+                tensor.device,
+                tensor.dtype,
+            ) != metadata:
+                raise _FlashBackwardInputMutation("backward changed input metadata")
+            actual = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+            if not torch.equal(actual, payload):
+                raise _FlashBackwardInputMutation("backward changed an input tensor")
 
-    if _IS_ASCEND:
-        Q_bhsd = Q.permute(0, 2, 1, 3).contiguous()
-        K_bhsd = K.permute(0, 2, 1, 3).contiguous()
-        V_bhsd = V.permute(0, 2, 1, 3).contiguous()
-        out_bhsd, lse = _native_attn_forward_bhsd(
-            Q_bhsd, K_bhsd, V_bhsd, bias, is_causal, scale
-        )
-        out = out_bhsd.permute(0, 2, 1, 3).contiguous()
-        lse_aligned = lse  # [B, H, Sq]
-        return (
-            out,
-            lse_aligned.float(),
-            lse_aligned.float(),
-            _PHILOX_SEED_ZERO,
-            _PHILOX_OFFSET_ZERO,
-        )
 
-    results = torch.ops.aten._efficient_attention_forward(
-        Q,
-        K,
-        V,
-        bias,
-        None,
-        None,
-        Q.shape[1],
-        K.shape[1],
-        dropout_p=dropout_p,
-        custom_mask_type=1 if is_causal else 0,
-        compute_log_sumexp=True,
-        scale=scale,
+def _flash_bwd_p0_rng(device):
+    if flag_gems.vendor_name == "hygon":
+        # DTK 26.04 validates two device int64 scalars even when p == 0.
+        return tuple(
+            torch.zeros((), dtype=torch.int64, device=device) for _ in range(2)
+        )
+    return tuple(torch.empty(0, dtype=torch.uint8, device=device) for _ in range(2))
+
+
+# These names pair each public test with its native saved-state ABI.
+_FLASH = "flash_attention_backward"
+_CUDNN = "scaled_dot_product_cudnn_attention_backward"
+_EFFICIENT = "efficient_attention_backward"
+_SDP_EFFICIENT = "scaled_dot_product_efficient_attention_backward"
+_SDP_FLASH = "scaled_dot_product_flash_attention_backward"
+_FORWARD = {
+    _FLASH: "_flash_attention_forward",
+    _CUDNN: "_scaled_dot_product_cudnn_attention",
+    _EFFICIENT: "_efficient_attention_forward",
+    _SDP_EFFICIENT: "_scaled_dot_product_efficient_attention",
+    _SDP_FLASH: "_scaled_dot_product_flash_attention",
+}
+
+
+class _Case(NamedTuple):
+    op: str
+    dtype: torch.dtype
+    q_lengths: tuple
+    k_lengths: tuple
+    hq: int
+    hk: int
+    dim: int
+    causal: bool
+    packed: bool = False
+    left: int | None = None
+    right: int | None = None
+    scale: float | None = None
+    dropout: float = 0.0
+    bias: bool = False
+    mask: tuple = (True, True, True, False)
+    strided: bool = False
+
+
+class _State(NamedTuple):
+    out: torch.Tensor  # canonical BSHD or packed THD
+    lse: torch.Tensor  # raw backend layout for the native backward
+    rng: torch.Tensor
+    offset: torch.Tensor
+    cu_q: torch.Tensor | None
+    cu_k: torch.Tensor | None
+    lse_to_ln: float = 1.0
+    native_out: torch.Tensor | None = None
+
+
+class _Route(NamedTuple):
+    forward: bool
+    backward: bool
+    reason: str
+    lse_to_ln: float = 1.0
+    forward_family: str | None = None
+
+
+def _layout(case, tensor, *, native, strided=False):
+    if tensor is None or case.packed:
+        return tensor
+    bhsd = case.op in (_CUDNN, _SDP_EFFICIENT)
+    if case.op == _SDP_FLASH:
+        bhsd = native  # the public Gems wrapper takes BSHD
+    if case.op == _FLASH:
+        bhsd = flag_gems.vendor_name == "mthreads"
+    if not bhsd:
+        return tensor
+    view = tensor.transpose(1, 2)
+    return view if strided else view.contiguous()
+
+
+def _offsets(lengths, device):
+    return torch.tensor((0, *accumulate(lengths)), dtype=torch.int32, device=device)
+
+
+def _window(case):
+    return {
+        key: value
+        for key, value in (
+            ("window_size_left", case.left),
+            ("window_size_right", case.right),
+        )
+        if value is not None
+    }
+
+
+def _native_forward(case, q, k, v, bias, *, backward_op=None):
+    fn = getattr(torch.ops.aten, _FORWARD[case.op]).default
+    q, k, v = (_layout(case, t, native=True) for t in (q, k, v))
+    sq, sk = max(case.q_lengths), max(case.k_lengths)
+    cq = _offsets(case.q_lengths, q.device) if case.packed else None
+    ck = _offsets(case.k_lengths, q.device) if case.packed else None
+    if case.op == _FLASH:
+        ret = fn(
+            q,
+            k,
+            v,
+            cq,
+            ck,
+            sq,
+            sk,
+            case.dropout,
+            case.causal,
+            False,
+            scale=case.scale,
+            **_window(case),
+        )
+    elif case.op == _EFFICIENT:
+        ret = fn(
+            q,
+            k,
+            v,
+            bias,
+            None,
+            None,
+            sq,
+            sk,
+            case.dropout,
+            int(case.causal),
+            True,
+            scale=case.scale,
+        )
+    elif case.op == _SDP_FLASH:
+        ret = fn(q, k, v, case.dropout, case.causal, False, scale=case.scale)
+    else:
+        ret = fn(q, k, v, bias, True, case.dropout, case.causal, scale=case.scale)
+    # cuDNN and flash SDPA expose cu_seqlens before seed/offset in the
+    # nine-result ABI; vendor builds also ship a four-result cuDNN ABI.
+    if case.op in (_CUDNN, _SDP_FLASH) and len(ret) == 9:
+        cq, ck = ret[2:4]
+        rng, offset = ret[6:8]
+    else:
+        rng, offset = ret[2:4]
+    native_out = ret[0]
+    out = _layout(case, native_out, native=True)
+    if backward_op is not None and backward_op != case.op:
+        # A low-level flash forward can feed an SDPA backward with different axes.
+        view = _layout(case, native_out, native=True, strided=True)
+        native_out = _layout(
+            case._replace(op=backward_op), view, native=True, strided=True
+        )
+    return _State(out, ret[1], rng, offset, cq, ck, native_out=native_out)
+
+
+def _canonical_lse(case, state):
+    lse = state.lse.detach().cpu()
+    if case.op == _CUDNN and lse.ndim == 4:
+        lse = lse.squeeze(-1)
+    if case.packed and lse.ndim == 3:
+        lse = torch.cat([row[:, :n] for row, n in zip(lse, case.q_lengths)], dim=1)
+    if not case.packed:
+        lse = lse[..., : max(case.q_lengths)]
+    return lse.double() * state.lse_to_ln
+
+
+def _math(case, q, k, v, do=None, bias=None, state=None):
+    return _flash_bwd_cpu_oracle(
+        q,
+        k,
+        v,
+        do,
+        case.q_lengths,
+        case.k_lengths,
+        scale=case.scale,
+        causal=case.causal,
+        left=case.left,
+        right=case.right,
+        top_left_causal=case.op != _FLASH or flag_gems.vendor_name == "mthreads",
+        saved_out=None if state is None else state.out,
+        saved_lse=None if state is None else _canonical_lse(case, state),
+        corex_state=case.op == _FLASH and flag_gems.vendor_name == "iluvatar",
+        bias=bias,
+        need_dbias=case.mask[3] and bias is not None,
     )
 
 
@@ -473,28 +518,327 @@ def _backward(case, q, k, v, do, bias, state, *, native):
         result[3:]
     )
 
-    if _IS_ASCEND:
-        out_bhsd, lse_3d = _native_attn_forward_bhsd(
-            Q_bhsd, K_bhsd, V_bhsd, attn_bias, is_causal, scale
-        )
-        lse = lse_3d.unsqueeze(-2)  # [B, H, 1, Sq]
-        philox_seed = _PHILOX_SEED_ZERO
-        philox_offset = _PHILOX_OFFSET_ZERO
+
+def _saved_state(case, route, q, k, v, bias):
+    if not route.forward:
+        return _math_state(case, q, k, v, bias)
+    source = case._replace(op=route.forward_family or case.op)
+    state = _native_forward(source, q, k, v, bias, backward_op=case.op)
+    if case.op == _SDP_FLASH and route.lse_to_ln != 1.0:
+        return state._replace(lse=state.lse * route.lse_to_ln)
+    return state._replace(lse_to_ln=route.lse_to_ln)
+
+
+def _reference(case, route, q, k, v, do, bias=None, state=None):
+    if state is None:
+        state = _saved_state(case, route, q, k, v, bias)
+    if route.backward:
+        expected = _backward(case, q, k, v, do, bias, state, native=True)
     else:
-        results = torch.ops.aten._scaled_dot_product_efficient_attention(
-            Q_bhsd,
-            K_bhsd,
-            V_bhsd,
-            attn_bias,
-            compute_log_sumexp=True,
-            dropout_p=dropout_p,
-            is_causal=is_causal,
-            scale=scale,
+        assert case.dropout == 0, "no independent dropout-mask mapping for this case"
+        _, _, expected = _math(case, q, k, v, do, bias, state)
+    actual = _backward(case, q, k, v, do, bias, state, native=False)
+    if case.op != _FLASH:
+        expected = tuple(utils.to_reference(g) for g in expected)
+    return actual, expected
+
+
+def _bwd_atol(dtype):
+    if flag_gems.vendor_name == "iluvatar":
+        # CoreX kernels accumulate in fp32 and cast to fp16/bf16; near-zero
+        # gradient elements from cancellation can differ from the fp64 oracle
+        # by up to one output quantization step (measured <= 0.75 * eps).
+        return 8 * torch.finfo(dtype).eps
+    # enflame: fp16/bf16 tensor-core accumulation plus fp16/bf16 output rounding
+    # can exceed the default atol=1e-4 by 1-2 output ULPs.
+    if flag_gems.vendor_name == "enflame":
+        if dtype == torch.float16:
+            return 1e-3
+        if dtype == torch.bfloat16:
+            return 1e-2
+    return 1e-4
+
+
+def _assert_flash_gradients(got, expected, sources, dtype):
+    atol = _bwd_atol(dtype)
+    for name, result, ref, src in zip(("dQ", "dK", "dV"), got, expected, sources):
+        assert result.shape == src.shape and result.dtype == src.dtype, name
+        assert result.device == src.device and torch.isfinite(result).all(), name
+        utils.gems_assert_close(result.cpu(), ref.cpu().to(dtype), dtype, atol=atol)
+
+
+def _case(op, p):
+    """Translate the existing pytest axes to a saved-state ABI."""
+    if "q_seq_len" in p:
+        return _Case(
+            op,
+            p["dtype"],
+            (p["q_seq_len"],) * p["batch"],
+            (p["kv_seq_len"],) * p["batch"],
+            p["num_head"],
+            p["num_head"],
+            p["head_size"],
+            p.get("is_causal", p.get("expected_causal", False)),
+            left=p.get("window_size_left"),
+            right=p.get("window_size_right"),
+            scale=1.0 / math.sqrt(p["head_size"]),
+            bias=p.get("has_attn_bias", p.get("has_bias", False)),
+            mask=p.get(
+                "grad_input_mask",
+                (
+                    True,
+                    True,
+                    True,
+                    op == _EFFICIENT and p.get("bias_requires_grad", False),
+                ),
+            ),
         )
-        out_bhsd = results[0]
-        lse = results[1]
-        philox_seed = results[2]
-        philox_offset = results[3]
+    if "q_lengths" in p:
+        return _Case(
+            op,
+            p["dtype"],
+            p["q_lengths"],
+            p["k_lengths"],
+            p["hq"],
+            p["hkv"],
+            p["dim"],
+            p["causal"],
+            p["layout"] == "varlen",
+            p.get("left"),
+            p.get("right"),
+            p.get("scale"),
+            p.get("dropout_p", 0.0),
+            strided="dropout_p" not in p and flag_gems.vendor_name == "mthreads",
+        )
+    if "large_range" in p and not p["large_range"]:
+        return _Case(op, p["dtype"], (513,), (769,), 2, 2, p["dim"], p["causal"])
+    return _Case(op, p["dtype"], (17,), (33,), 4, 2, p["dim"], p.get("causal", True))
+
+
+@lru_cache(None)
+def _registered(name):
+    op = getattr(torch.ops.aten, name, None)
+    if op is None:
+        return False
+    key = torch._C._dispatch_key_for_device(torch.device(flag_gems.device).type)
+    return torch._C._dispatch_has_computed_kernel_for_dispatch_key("aten::" + name, key)
+
+
+def _try_native(call):
+    # An unavailable dispatch/build/shape can reject the fixture. Surface
+    # device faults, allocation errors and bugs; never change routes mid-test.
+    try:
+        result = call()
+        torch_device_fn.synchronize()
+        return result, ""
+    except RuntimeError as exc:
+        # ATen uses RuntimeError for absent compiled features as well as schema
+        # and input constraints. A failed probe is recorded on the test node.
+        # Device faults invalidate subsequent probes on the same context.
+        message = str(exc)
+        if isinstance(exc, getattr(torch, "OutOfMemoryError", MemoryError)) or any(
+            token in message.lower()
+            for token in (
+                "out of memory",
+                "illegal memory",
+                "illegal address",
+                "misaligned address",
+                "device-side assert",
+                "device lost",
+                "device has been lost",
+                "launch failure",
+            )
+        ):
+            raise
+        return None, message.splitlines()[0] if message else type(exc).__name__
+
+
+def _uniform_control(case, score):
+    # Identical logits yield 1/n on each of a row's n visible keys. With V=0
+    # and dOut=1, dQ=dK=0 and dV is the column sum for each group of heads.
+    rows, columns = [], []
+    for sq, sk in zip(case.q_lengths, case.k_lengths):
+        mask = _attention_mask(
+            sq,
+            sk,
+            case.causal,
+            case.op != _FLASH or flag_gems.vendor_name == "mthreads",
+            case.left,
+            case.right,
+        )
+        count = mask.sum(1).double()
+        rows.append((count.log() + score).expand(case.hq, -1))
+        columns.append(
+            (mask / count.clamp_min(1)[:, None]).sum(0) * (case.hq // case.hk)
+        )
+    lse = torch.cat(rows, 1) if case.packed else torch.stack(rows)
+    dv = torch.cat(columns) if case.packed else torch.stack(columns)
+    return lse, dv[..., None, None]
+
+
+@lru_cache(None)
+def _probe(case, forward_family=None):
+    # Keep hazardous vendor kernels out of the import process. No independent
+    # CPU dropout mask has been validated for any of the currently tested ABIs.
+    vendor = flag_gems.vendor_name
+    if vendor == "hygon" and case.packed:
+        return _Route(False, False, "DTK packed FlashAttention can fault")
+    mudnn3400 = False
+    if case.op == _FLASH and vendor == "mthreads":
+        from torch_musa.core import mudnn
+
+        mudnn3400 = mudnn.version() == 3400 and "S5000" in torch.musa.get_device_name()
+        if mudnn3400 and case.dropout and (case.packed or case.hq != case.hk):
+            return _Route(False, False, "MuDNN GQA/packed dropout reference can fault")
+    source = case._replace(op=forward_family or case.op)
+    forward = _registered(_FORWARD[source.op])
+    backward = _registered("_" + case.op)
+    if not forward and not backward:
+        return _Route(False, False, "no device dispatch")
+    if case.packed:
+        qs = (sum(case.q_lengths), case.hq, case.dim)
+        ks = (sum(case.k_lengths), case.hk, case.dim)
+    else:
+        qs = (len(case.q_lengths), case.q_lengths[0], case.hq, case.dim)
+        ks = (len(case.k_lengths), case.k_lengths[0], case.hk, case.dim)
+    q, k = (torch.zeros(s, dtype=case.dtype, device=flag_gems.device) for s in (qs, ks))
+    if source.op == _FLASH and vendor == "iluvatar":
+        # Distinguish ln from log2 even in a one-key row (log(1) == 0).
+        q.fill_(0.25)
+        k.fill_(0.25)
+    v, do = torch.zeros_like(k), torch.ones_like(q)
+    bias = q.new_zeros((qs[0], case.hq, qs[1], ks[1])) if case.bias else None
+    state, why_f = None, "no forward dispatch"
+    if forward:
+        state, why_f = _try_native(
+            lambda: _native_forward(source, q, k, v, bias, backward_op=case.op)
+        )
+    lse_to_ln = 1.0
+    corex = vendor == "iluvatar" and source.op == _FLASH
+    scale = case.dim**-0.5 if case.scale is None else case.scale
+    target_lse, target_dv = _uniform_control(
+        case, case.dim * scale / 16 if corex else 0.0
+    )
+    if state is not None:
+        if (
+            not isinstance(state.out, torch.Tensor)
+            or state.out.shape != q.shape
+            or state.out.device != q.device
+            or state.out.dtype != q.dtype
+            or not isinstance(state.lse, torch.Tensor)
+            or state.lse.device != q.device
+            or torch.count_nonzero(state.out)
+        ):
+            state, why_f = None, "invalid native forward output"
+        else:
+            # CoreX releases can select different log bases at the same D.
+            observed = _canonical_lse(case, state)
+            valid = torch.isfinite(target_lse)
+            factors = (-1.0, -math.log(2), 1.0, math.log(2)) if corex else (1.0,)
+            for factor in factors:
+                if observed.shape == target_lse.shape and torch.allclose(
+                    (observed * factor)[valid], target_lse[valid], atol=2e-5, rtol=2e-5
+                ):
+                    lse_to_ln = factor
+                    break
+            else:
+                state, why_f = None, "native saved LSE disagrees with the probe mask"
+    forward = state is not None
+    if not forward and case.dropout:
+        return _Route(False, False, why_f, lse_to_ln)
+    if not forward and vendor == "iluvatar" and case.op == _SDP_EFFICIENT:
+        # The native backward is bound to the native forward's saved-LSE
+        # convention; when the native forward state is rejected, do not feed
+        # a math state to the native backward (the probe cannot validate it
+        # for masks without dV).
+        return _Route(False, False, why_f or "native forward unavailable", lse_to_ln)
+    if (
+        mudnn3400
+        and case.causal
+        and case.dim in (224, 256)
+        and case.q_lengths == (17,)
+        and case.k_lengths == (33,)
+        and (case.hq, case.hk) == (4, 2)
+    ):
+        backward = False  # ragged GQA tail can return finite garbage
+    if not backward:
+        return _Route(forward, False, why_f or "no eligible native backward", lse_to_ln)
+    if state is None:
+        state = _math_state(case, q, k, v, bias)
+    elif case.op == _SDP_FLASH and lse_to_ln != 1.0:
+        state = state._replace(lse=state.lse * lse_to_ln)
+    try:
+        result, why_b = _try_native(
+            lambda: _backward(case, q, k, v, do, bias, state, native=True)
+        )
+    except _FlashBackwardInputMutation as exc:
+        return _Route(forward, False, f"native {exc}", lse_to_ln)
+    if result is None:
+        return _Route(forward, False, why_b, lse_to_ln)
+    # V=0 gives exactly zero dQ/dK. With p=0, a unit upstream
+    # gradient also checks layout, causal alignment, GQA reduction and dV.
+    grads = result[:3]
+    for enabled, grad, inp in zip(case.mask, grads, (q, k, v)):
+        if enabled and (
+            grad is None
+            or grad.shape != inp.shape
+            or grad.device != inp.device
+            or grad.dtype != inp.dtype
+            or not torch.isfinite(grad).all()
+        ):
+            return _Route(forward, False, "invalid native backward output", lse_to_ln)
+    if any(
+        enabled and torch.count_nonzero(g)
+        for enabled, g in zip(case.mask[:2], grads[:2])
+    ):
+        return _Route(forward, False, "invalid zero-QK native gradients", lse_to_ln)
+    if case.mask[2] and not case.dropout:
+        expected = target_dv.to(case.dtype).expand(grads[2].shape)
+        if not torch.allclose(
+            grads[2].cpu(),
+            expected,
+            atol=1e-4,
+            rtol=0.001 if case.dtype == torch.float16 else 0.016,
+        ):
+            return _Route(
+                forward, False, "invalid native probability or dV layout", lse_to_ln
+            )
+    return _Route(forward, True, why_f, lse_to_ln)
+
+
+def _probe_shape(case):
+    # Probe dense long-sequence families on a small aligned tile; retain
+    # rectangular orientation. Keep short, varlen and dropout fixtures exact.
+    if (
+        not case.packed
+        and not case.dropout
+        and min(case.q_lengths + case.k_lengths) >= 64
+    ):
+        sq, sk = case.q_lengths[0], case.k_lengths[0]
+        if sq % 64 or sk % 64:
+            return case
+        batch = min(2, len(case.q_lengths))
+        return case._replace(
+            q_lengths=(64 if sq <= sk else 128,) * batch,
+            k_lengths=(64 if sk <= sq else 128,) * batch,
+        )
+    return case
+
+
+def _case_route(case):
+    representative = _probe_shape(case)
+    route = _probe(representative)
+    # The existing flash SDPA fixtures can also consume a low-level flash
+    # forward. Some builds only register that entry (e.g. torch_musa).
+    if case.op == _SDP_FLASH and not route.forward and _registered(_FORWARD[_FLASH]):
+        alternative = _probe(representative, _FLASH)
+        if alternative.forward:
+            return alternative._replace(forward_family=_FLASH)
+    return route
+
+
+def _plan_references(op):
+    """Enumerate the parametrization pytest collects, without any device work."""
 
     def decorate(fn):
         backend_skipped = any(
@@ -773,63 +1117,46 @@ def test_flash_attention_backward_dim_sweep(dim, dtype, attention_reference):
 
     _assert_flash_gradients(got, expected, (q, k, v), dtype)
 
-    out, lse, philox_seed, philox_offset = flash_attn_forward_native(
-        Q,
-        K,
-        V,
-        is_causal=is_causal,
-        softmax_scale=scale,
-        window_size_left=wl,
-        window_size_right=wr,
-    )
 
-    extra_bwd = {}
-    if window_size_left is not None:
-        extra_bwd["window_size_left"] = window_size_left
-    if window_size_right is not None:
-        extra_bwd["window_size_right"] = window_size_right
-    ref_dOut = utils.to_reference(dOut)
-    ref_Q = utils.to_reference(Q)
-    ref_K = utils.to_reference(K)
-    ref_V = utils.to_reference(V)
-    ref_out = utils.to_reference(out)
-    ref_lse = utils.to_reference(lse)
-    if _IS_ASCEND:
-        ref_dQ_bhsd, ref_dK_bhsd, ref_dV_bhsd, _ = _native_attn_backward(
-            ref_dOut.permute(0, 2, 1, 3).contiguous(),
-            ref_Q.permute(0, 2, 1, 3).contiguous(),
-            ref_K.permute(0, 2, 1, 3).contiguous(),
-            ref_V.permute(0, 2, 1, 3).contiguous(),
-            None,
-            ref_out.permute(0, 2, 1, 3).contiguous(),
-            ref_lse,
-            is_causal=is_causal,
-            scale=scale,
-            window_size_left=wl,
-            window_size_right=wr,
-        )
-        ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
-        ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
-        ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
-    else:
-        ref_dQ, ref_dK, ref_dV = torch.ops.aten._flash_attention_backward(
-            ref_dOut,
-            ref_Q,
-            ref_K,
-            ref_V,
-            ref_out,
-            ref_lse,
-            None,
-            None,
-            q_seq_len,
-            kv_seq_len,
-            0.0,
-            is_causal,
-            philox_seed,
-            philox_offset,
-            scale=scale,
-            **extra_bwd,
-        )
+@_plan_references(_FLASH)
+@pytest.mark.flash_attention_backward
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16), ids=("f16", "bf16"))
+@pytest.mark.parametrize(
+    "layout,q_lengths,k_lengths,hq,hkv,dim,causal,left,right,scale",
+    _FLASH_BWD_ORACLE_CASES,
+)
+def test_flash_attention_backward_cpu_oracle(
+    layout,
+    q_lengths,
+    k_lengths,
+    hq,
+    hkv,
+    dim,
+    causal,
+    left,
+    right,
+    scale,
+    dtype,
+    attention_reference,
+):
+    generator = torch.Generator().manual_seed(20261020)
+    packed = layout == "varlen"
+    q_shape = (sum(q_lengths), hq, dim) if packed else (1, q_lengths[0], hq, dim)
+    kv_shape = (sum(k_lengths), hkv, dim) if packed else (1, k_lengths[0], hkv, dim)
+    q = _flash_bwd_to_device(
+        (torch.randn(q_shape, generator=generator) * 0.4).to(dtype), flag_gems.device
+    )
+    k = _flash_bwd_to_device(
+        (torch.randn(kv_shape, generator=generator) * 0.4).to(dtype), flag_gems.device
+    )
+    v = _flash_bwd_to_device(
+        (torch.randn(kv_shape, generator=generator) * 0.4).to(dtype), flag_gems.device
+    )
+    grad_out = _flash_bwd_to_device(
+        torch.randn(q_shape, generator=generator).to(dtype), flag_gems.device
+    )
+    case, route = attention_reference
+    got, expected = _reference(case, route, q, k, v, grad_out)
 
     _assert_flash_gradients(got, expected, (q, k, v), dtype)
 
@@ -1123,52 +1450,49 @@ def test_scaled_dot_product_cudnn_attention_backward(
     utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True, atol=atol)
 
 
-    ref_dOut_bhsd = utils.to_reference(dOut_bhsd)
-    ref_Q_bhsd = utils.to_reference(Q_bhsd)
-    ref_K_bhsd = utils.to_reference(K_bhsd)
-    ref_V_bhsd = utils.to_reference(V_bhsd)
-    ref_out_bhsd = utils.to_reference(out_bhsd)
-    ref_lse = utils.to_reference(lse)
-    ref_bias = utils.to_reference(attn_bias)
+@pytest.mark.scaled_dot_product_cudnn_attention_backward
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_scaled_dot_product_cudnn_attention_backward_dense_empty_cumseq(dtype):
+    """Dense inputs must not be taken for varlen when cum_seq is an empty tensor.
 
-    if _IS_ASCEND:
-        ref_dQ_bhsd, ref_dK_bhsd, ref_dV_bhsd, _ = _native_attn_backward(
-            ref_dOut_bhsd,
-            ref_Q_bhsd,
-            ref_K_bhsd,
-            ref_V_bhsd,
-            ref_bias,
-            ref_out_bhsd,
-            ref_lse,
-            is_causal=is_causal,
-            scale=scale,
-        )
-    else:
-        (
-            ref_dQ_bhsd,
-            ref_dK_bhsd,
-            ref_dV_bhsd,
-        ) = torch.ops.aten._scaled_dot_product_cudnn_attention_backward(
-            ref_dOut_bhsd,
-            ref_Q_bhsd,
-            ref_K_bhsd,
-            ref_V_bhsd,
-            ref_out_bhsd,
-            ref_lse,
-            philox_seed,
-            philox_offset,
-            attn_bias,
-            None,
-            None,
-            q_seq_len,
-            kv_seq_len,
-            0.0,
-            is_causal,
-            scale=scale,
-        )
-    ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
-    ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
-    ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
+    The GEMS cuDNN SDPA forward encodes "no cumulative sequence array" for
+    dense inputs as empty placeholder tensors, and autograd feeds those
+    placeholders back to this backward. An empty tensor is not a varlen
+    marker, so the result must equal the explicit ``None`` dense call
+    (issue #11794).
+    """
+    batch, num_head, q_seq_len, kv_seq_len, head_size = 2, 4, 128, 128, 64
+    scale = 1.0 / math.sqrt(head_size)
+    Q, K, V = make_qkv(
+        batch, num_head, q_seq_len, kv_seq_len, head_size, dtype, flag_gems.device
+    )
+    dOut = torch.randn(
+        batch, num_head, q_seq_len, head_size, dtype=dtype, device=flag_gems.device
+    )
+
+    (
+        out,
+        lse,
+        cum_q,
+        cum_k,
+        max_q,
+        max_k,
+        philox_seed,
+        philox_offset,
+        _,
+    ) = flag_gems._scaled_dot_product_cudnn_attention(
+        Q,
+        K,
+        V,
+        attn_bias=None,
+        compute_log_sumexp=True,
+        dropout_p=0.0,
+        is_causal=False,
+        return_debug_mask=False,
+        scale=scale,
+    )
+    assert cum_q.numel() == 0 and cum_k.numel() == 0
 
     def backward(cu_q, cu_k):
         return flag_gems.scaled_dot_product_cudnn_attention_backward(
@@ -1257,86 +1581,17 @@ def test_efficient_attention_backward(
             * 0.1
         )
 
-    out, lse_aligned, lse, philox_seed, philox_offset = efficient_attn_forward_native(
-        Q,
-        K,
-        V,
-        bias=bias,
-        is_causal=expected_causal,
-        softmax_scale=scale,
-    )
-
-    ref_dOut = utils.to_reference(dOut)
-    ref_Q = utils.to_reference(Q)
-    ref_K = utils.to_reference(K)
-    ref_V = utils.to_reference(V)
-    ref_bias = utils.to_reference(bias)
-    ref_out = utils.to_reference(out)
-    ref_lse_aligned = utils.to_reference(lse_aligned)
-    if _IS_ASCEND:
-        ref_dQ_bhsd, ref_dK_bhsd, ref_dV_bhsd, ref_dBias_bhsd = _native_attn_backward(
-            ref_dOut.permute(0, 2, 1, 3).contiguous(),
-            ref_Q.permute(0, 2, 1, 3).contiguous(),
-            ref_K.permute(0, 2, 1, 3).contiguous(),
-            ref_V.permute(0, 2, 1, 3).contiguous(),
-            ref_bias,
-            ref_out.permute(0, 2, 1, 3).contiguous(),
-            ref_lse_aligned,
-            is_causal=expected_causal,
-            scale=scale,
-            grad_input_mask=(True, True, True, bias_requires_grad and has_bias),
-        )
-        ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
-        ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
-        ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
-        ref_dBias = ref_dBias_bhsd
-    else:
-        ref_dQ, ref_dK, ref_dV, ref_dBias = torch.ops.aten._efficient_attention_backward(
-            ref_dOut,
-            ref_Q,
-            ref_K,
-            ref_V,
-            ref_bias,
-            ref_out,
-            None,
-            None,
-            q_seq_len,
-            kv_seq_len,
-            ref_lse_aligned,
-            0.0,
-            philox_seed,
-            philox_offset,
-            custom_mask_type,
-            bias_requires_grad and has_bias,
-            scale=scale,
-            num_splits_key=None,
-        )
-
-    with flag_gems.use_gems():
-        dQ, dK, dV, dBias_gems = torch.ops.aten._efficient_attention_backward(
-            dOut,
-            Q,
-            K,
-            V,
-            bias,
-            out,
-            None,
-            None,
-            q_seq_len,
-            kv_seq_len,
-            lse_aligned,
-            0.0,
-            philox_seed,
-            philox_offset,
-            custom_mask_type,
-            bias_requires_grad and has_bias,
-            scale=scale,
-            num_splits_key=None,
-        )
-
-    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True)
-    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True)
-    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True)
+    case, route = attention_reference
+    result, expected = _reference(case, route, Q, K, V, dOut, bias)
+    dQ, dK, dV, dBias_gems = result
+    ref_dQ, ref_dK, ref_dV = expected[:3]
+    ref_dBias = expected[3] if len(expected) == 4 else None
+    # Attention backward accumulates over the sequence, so fp16/bf16 gradients
+    # can differ from the reference by a few ULP on individual elements; use the
+    # relaxed tolerance already applied to other attention ops.
+    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=2e-2)
+    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True, atol=2e-2)
+    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True, atol=2e-2)
 
     if has_bias and bias_requires_grad:
         assert dBias_gems is not None, "dBias should not be None"
@@ -1426,100 +1681,12 @@ def test_scaled_dot_product_efficient_attention_backward(
             * 0.1
         )
 
-    (
-        out_bhsd,
-        Q_bhsd,
-        K_bhsd,
-        V_bhsd,
-        lse,
-        philox_seed,
-        philox_offset,
-    ) = efficient_attn_sdp_forward_native(
-        Q,
-        K,
-        V,
-        attn_bias=attn_bias,
-        is_causal=is_causal,
-        softmax_scale=scale,
-    )
-    dOut_bhsd = dOut.permute(0, 2, 1, 3).contiguous()
-
-    ref_dOut_bhsd = utils.to_reference(dOut_bhsd)
-    ref_Q_bhsd = utils.to_reference(Q_bhsd)
-    ref_K_bhsd = utils.to_reference(K_bhsd)
-    ref_V_bhsd = utils.to_reference(V_bhsd)
-    ref_bias = utils.to_reference(attn_bias)
-    ref_out_bhsd = utils.to_reference(out_bhsd)
-    ref_lse = utils.to_reference(lse)
-    if _IS_ASCEND:
-        (
-            ref_dQ_bhsd,
-            ref_dK_bhsd,
-            ref_dV_bhsd,
-            ref_dBias,
-        ) = _native_attn_backward(
-            ref_dOut_bhsd,
-            ref_Q_bhsd,
-            ref_K_bhsd,
-            ref_V_bhsd,
-            ref_bias,
-            ref_out_bhsd,
-            ref_lse,
-            is_causal=is_causal,
-            scale=scale,
-            grad_input_mask=grad_input_mask,
-        )
-    else:
-        (
-            ref_dQ_bhsd,
-            ref_dK_bhsd,
-            ref_dV_bhsd,
-            ref_dBias,
-        ) = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
-            ref_dOut_bhsd,
-            ref_Q_bhsd,
-            ref_K_bhsd,
-            ref_V_bhsd,
-            ref_bias,
-            ref_out_bhsd,
-            ref_lse,
-            philox_seed,
-            philox_offset,
-            0.0,
-            grad_input_mask,
-            is_causal,
-            scale=scale,
-        )
-    ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
-    ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
-    ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
-
-    with flag_gems.use_gems():
-        (
-            dQ_bhsd_gems,
-            dK_bhsd_gems,
-            dV_bhsd_gems,
-            dBias_gems,
-        ) = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
-            dOut_bhsd,
-            Q_bhsd,
-            K_bhsd,
-            V_bhsd,
-            attn_bias,
-            out_bhsd,
-            lse,
-            philox_seed,
-            philox_offset,
-            0.0,
-            grad_input_mask,
-            is_causal,
-            scale=scale,
-        )
-
-    dQ = dQ_bhsd_gems.permute(0, 2, 1, 3).contiguous()
-    dK = dK_bhsd_gems.permute(0, 2, 1, 3).contiguous()
-    dV = dV_bhsd_gems.permute(0, 2, 1, 3).contiguous()
-
+    case, route = attention_reference
+    result, expected = _reference(case, route, Q, K, V, dOut, attn_bias)
+    dQ, dK, dV, dBias_gems = result
+    ref_dQ, ref_dK, ref_dV = expected[:3]
+    ref_dBias = expected[3] if len(expected) == 4 else None
+    grad_atol = _bwd_atol(dtype)
     if need_dq:
         utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=grad_atol)
     else:

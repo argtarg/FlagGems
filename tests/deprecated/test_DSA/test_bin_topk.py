@@ -21,9 +21,7 @@ import torch
 import flag_gems
 
 # Import your operator
-from flag_gems.fused.DSA.bin_topk import (
-    bucket_sort_topk,  # Replace with actual module name
-)
+from flag_gems.deprecated.DSA.bin_topk import HAS_TLE, bucket_sort_topk
 
 
 def assert_set_similar(actual, expected, dtype, equal_nan=False):
@@ -69,7 +67,7 @@ def init_seed(seed):
     np.random.seed(seed)
 
 
-from ..accuracy_utils import to_reference
+from ...accuracy_utils import to_reference
 
 
 device = flag_gems.device

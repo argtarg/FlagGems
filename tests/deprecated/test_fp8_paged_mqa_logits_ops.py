@@ -30,15 +30,15 @@ try:
     SM90_AVAILABLE = current_platform.has_device_capability(90)
 
 except ImportError:
-    from flag_gems.ops.fp8_paged_mqa_logits import fp8_paged_mqa_logits
+    from flag_gems.deprecated.fp8_paged_mqa_logits import fp8_paged_mqa_logits
     VLLM_AVAILABLE = False
     DEEPGEMM_AVAILABLE = False
     SM90_AVAILABLE = False
 
 import flag_gems
 
-from . import conftest as cfg
-from .accuracy_utils import gems_assert_close, to_reference
+from .. import conftest as cfg
+from ..accuracy_utils import gems_assert_close, to_reference
 
 device = flag_gems.device
 

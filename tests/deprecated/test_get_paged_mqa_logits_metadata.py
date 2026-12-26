@@ -25,6 +25,14 @@ random.seed(42)
 
 NUM_SMS = 80
 
+try:
+    from vllm.utils.deep_gemm import get_num_sms, get_paged_mqa_logits_metadata
+    from vllm.utils.import_utils import has_deep_gemm
+
+    DEEPGEMM_AVAILABLE = has_deep_gemm()
+except Exception:
+    DEEPGEMM_AVAILABLE = False
+
 
 def _get_paged_mqa_logits_metadata_ref(context_lens, block_size, num_sms):
     """Native PyTorch reference for get_paged_mqa_logits_metadata.

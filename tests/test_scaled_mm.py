@@ -33,10 +33,16 @@ from flag_gems.runtime import torch_device_fn
 
 from .conftest import QUICK_MODE
 
-# pytestmark = pytest.mark.skipif(
-#     flag_gems.vendor_name in ["ascend"],
-#     reason="https://github.com/flagos-ai/FlagGems/issues/3387",
-# )
+logger = logging.getLogger(__name__)
+FP8_NAMES = ("float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz")
+# output dtype, scaling scheme, bias. Matrix inputs are always FP8.
+CONFIGS = (
+    (torch.float16, "scalar", True),
+    (torch.bfloat16, "scalar", True),
+    (torch.float32, "scalar", False),
+    (torch.bfloat16, "rowwise", True),
+    (None, "scalar", False),
+)
 
 
 @triton.jit

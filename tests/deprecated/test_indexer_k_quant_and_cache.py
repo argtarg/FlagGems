@@ -19,7 +19,7 @@ import torch
 from packaging.version import InvalidVersion, Version
 
 import flag_gems
-from flag_gems.fused import indexer_k_quant_and_cache
+from flag_gems.deprecated import indexer_k_quant_and_cache
 
 from .. import accuracy_utils as utils
 from .. import conftest as cfg

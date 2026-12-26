@@ -19,15 +19,16 @@ import torch
 
 import flag_gems
 
-from . import conftest as cfg
-from .accuracy_utils import gems_assert_close, to_reference
+from .. import accuracy_utils as utils
+from .. import conftest as cfg
+from ..accuracy_utils import gems_assert_close, to_reference
 
 try:
     from vllm.utils.deep_gemm import fp8_mqa_logits
 
     _VLLM_REF_AVAILABLE = True
 except ImportError:
-    from flag_gems.ops import fp8_mqa_logits
+    from flag_gems.deprecated import fp8_mqa_logits
 
     _VLLM_REF_AVAILABLE = False
 

@@ -26,7 +26,7 @@ from .torch_src.sparse_mla_fwd import (
 )
 
 try:
-    from ..accuracy_utils import gems_assert_close, init_seed, to_reference
+    from ...accuracy_utils import gems_assert_close, init_seed, to_reference
 except ImportError:
     # Accuracy check function
     def gems_assert_close(

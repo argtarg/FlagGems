@@ -19,7 +19,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import device as _runtime_device
+from flag_gems.utils.device_info import get_device_capability
 from flag_gems.utils.triton_version_utils import has_triton_tle
 
 # On Ascend NPU, the Unified Buffer (UB) is limited to 216 KB (1769472 bits).

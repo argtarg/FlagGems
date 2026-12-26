@@ -18,7 +18,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.get_scheduler_metadata import (
+from flag_gems.deprecated.get_scheduler_metadata import (
     get_num_splits,
     get_optimal_block_mn,
     get_pack_gqa,

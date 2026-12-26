@@ -25,7 +25,7 @@ from .torch_src.fp8_lighting_indexer import (
 )
 from .utils import generate_random_cu_seqlens
 
-from .. import conftest as cfg
+from ... import conftest as cfg
 
 
 # Accuracy check function

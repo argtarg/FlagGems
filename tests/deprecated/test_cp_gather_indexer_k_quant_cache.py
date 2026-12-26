@@ -20,7 +20,7 @@ import torch
 from packaging.version import InvalidVersion, Version
 
 import flag_gems
-from flag_gems.fused import cp_gather_indexer_k_quant_cache
+from flag_gems.deprecated import cp_gather_indexer_k_quant_cache
 
 from .. import accuracy_utils as utils
 
