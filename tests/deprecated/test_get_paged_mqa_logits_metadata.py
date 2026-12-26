@@ -143,8 +143,10 @@ def _reference(context_lens_2d, block_kv, num_sms):
 # Without DeepGEMM the reference runs on CPU, which this kernel test reaches
 # through CUDA tensors; devices other than CUDA keep skipping as before.
 pytestmark = pytest.mark.skipif(
-    not DEEPGEMM_REFERENCE and not torch.cuda.is_available(),
-    reason="vllm with deep_gemm (or a CUDA device) is required.",
+    not DEEPGEMM_REFERENCE
+    and not torch.cuda.is_available()
+    and flag_gems.vendor_name != "ascend",
+    reason="vllm with deep_gemm (or a CUDA/Ascend device) is required.",
 )
 
 # Shape configs for QUICK_MODE
@@ -167,7 +169,16 @@ def test_get_paged_mqa_logits_metadata(batch_size, next_n, avg_ctx_len, block_kv
         .to(torch.int32)
     )
 
-    ref = _get_paged_mqa_logits_metadata_ref(context_lens_2d, 64, NUM_SMS)
-    res = flag_gems.get_paged_mqa_logits_metadata(context_lens_2d, 64, NUM_SMS)
+    if DEEPGEMM_REFERENCE:
+        num_sms = get_num_sms()
+    elif torch.cuda.is_available():
+        num_sms = torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+    else:
+        num_sms = NUM_SMS
+
+    ref = _reference(context_lens_2d, block_kv, num_sms)
+    res = flag_gems.get_paged_mqa_logits_metadata(context_lens_2d, block_kv, num_sms)
 
     assert torch.equal(ref.cpu(), res.cpu())
