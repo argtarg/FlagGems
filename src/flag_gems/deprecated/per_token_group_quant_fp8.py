@@ -29,6 +29,7 @@ from flag_gems.utils.device_info import get_device_capability
 # absmax/float32_max scale is subnormal and flushes to zero on that device).
 if torch_device_fn.is_available() and (
     get_device_capability() >= (9, 0) or runtime.device.vendor_name == "iluvatar"
+    or runtime.device.vendor_name == "ascend"
 ):
     SUPPORTED_FP8_DTYPE = torch.float8_e4m3fn
 else:
