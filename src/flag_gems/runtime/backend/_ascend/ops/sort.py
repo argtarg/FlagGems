@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 
-from flag_gems.ops.sort import index_autograd
+from flag_gems.ops.topk import _get_finfo_val, _get_iinfo_val
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.sort_utils import validate_sort_extent
@@ -72,301 +72,73 @@ def _sort_rows_kernel(
     R: tl.constexpr,
     DESC: tl.constexpr,
 ):
-    for row_start in range(tl.program_id(0) * R, ROWS, tl.num_programs(0) * R):
-        row = row_start + tl.arange(0, R)
-        remaining = row.to(tl.int64)
-        src = tl.full((R,), 0, tl.int64)
-        dst = tl.full((R,), 0, tl.int64)
-        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-            coord = remaining % SHAPE[axis]
-            remaining = remaining // SHAPE[axis]
-            src += coord * STRIDES[axis]
-            dst += coord * OUT_STRIDES[axis]
-        lane = tl.arange(0, B)
-        valid = (row[:, None] < ROWS) & (lane[None, :] < N)
-        values = tl.load(X + src[:, None] + lane[None, :] * AXIS, valid, other=0)
-        key = _sort_key(values, DESC)
-        permutation = tl.broadcast_to(lane[None, :], (R, B))
-        for step in tl.static_range(triton.cdiv(values.dtype.primitive_bitwidth, 16)):
-            digit = ((key >> (step * 16)) & 65535).to(tl.int32).to(tl.float32)
-            if step > 0:
-                digit = tl.gather(digit, permutation, axis=1)
-            code = (digit.to(tl.int32) << LOG_B) | lane[None, :]
-            code = tl.where(valid, code, 1 << (16 + LOG_B))
-            # Encode bounded integer keys as positive normal FP32 bits, avoiding
-            # numeric rounding while using Ascend's native Vector sort.
-            encoded = (code + 8388608).to(tl.float32, bitcast=True)
-            ordered = al.sort(encoded, dim=-1, descending=False)
-            current = (ordered.to(tl.int32, bitcast=True) - 8388608) & (B - 1)
-            if step == 0:
-                permutation = current
-            else:
-                permutation = tl.gather(permutation.to(tl.float32), current, axis=1).to(
-                    tl.int32
-                )
-        if values.dtype.primitive_bitwidth == 16:
-            raw = values.to(tl.int16, bitcast=True).to(tl.float32)
-            result = (
-                tl.gather(raw, permutation, axis=1)
-                .to(tl.int16)
-                .to(values.dtype, bitcast=True)
-            )
-        else:
-            raw = values.to(tl.float32, bitcast=True)
-            result = tl.gather(raw, permutation, axis=1).to(values.dtype, bitcast=True)
-        offsets = dst[:, None] + lane[None, :] * OUT_AXIS
-        tl.store(Y + offsets, result, valid)
-        tl.store(indices_out + offsets, permutation.to(tl.int64), valid)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < N
+    offset = tl.program_id(0) * N + cols
+    in_ptr += offset
+    out_ptr += offset
+    out_index_ptr += offset
 
+    if IS_FLOAT:
+        mask_val = _get_finfo_val(in_ptr.dtype.element_ty, return_max=not DESCENDING)
+        in_val = tl.load(in_ptr, mask=mask, other=mask_val)
+        in_val = tl.where(in_val.dtype.is_fp64(), in_val, in_val.to(tl.float32))
 
-@triton.jit
-def _sort_tiles_kernel(X, Keys, Indices, N, B: tl.constexpr, DESC: tl.constexpr):
-    task = tl.program_id(0)
-    tiles = tl.cdiv(N, B)
-    start = task % tiles * B
-    lane = tl.arange(0, B)
-    offset = task // tiles * N + start + lane
-    valid = start + lane < N
-    values = tl.load(X + offset, valid, other=0).to(tl.float32)
-    # Sort by canonical values. The final pass restores original zeros and NaNs.
-    raw = values.to(tl.int32, bitcast=True)
-    mag = raw & 0x7FFFFFFF
-    raw = tl.where(mag == 0, 0, raw)
-    raw = tl.where(mag > 0x7F800000, 0x7FC00000, raw)
-    bits = tl.where(valid, raw, -0x00800000 if DESC else 0x7FC00000)
-    # A 16-bit digit and the lane fit in the finite positive FP32 bit range.
-    # Sorting the low digit first makes each high-digit tie stable.
-    key = bits ^ tl.where(bits < 0, -1, -2147483648)
-    if DESC:
-        key = key ^ -1
-    low = (key & 65535).to(tl.int32) * B + lane
-    first = al.sort((low + 8388608).to(tl.float32, bitcast=True))
-    perm = first.to(tl.int32, bitcast=True) & (B - 1)
-    high = tl.gather(((key >> 16) & 65535).to(tl.float32), perm, 0)
-    code = high.to(tl.int32) * B + lane
-    second = al.sort((code + 8388608).to(tl.float32, bitcast=True))
-    order = second.to(tl.int32, bitcast=True) & (B - 1)
-    perm = tl.gather(perm.to(tl.float32), order, 0).to(tl.int32)
-    ordered = tl.gather(bits.to(tl.float32, bitcast=True), perm, 0)
-    tl.store(Keys + offset, ordered, valid)
-    tl.store(Indices + offset, start + perm, valid)
-
-
-@triton.jit
-def _ordered_bits(value):
-    # Signed integer order, including the canonical NaN after positive infinity.
-    bits = value.to(tl.int32, bitcast=True)
-    return bits ^ ((bits >> 31) & 0x7FFFFFFF)
-
-
-@libentry()
-@triton.jit
-def _sort_partition_kernel(K, C, N, RUN, B: tl.constexpr, DESC: tl.constexpr):
-    task = tl.program_id(0)
-    tiles = tl.cdiv(N, B)
-    start = task % tiles * B
-    diag = start % (2 * RUN)
-    pair = start - diag
-    base = task // tiles * N + pair
-    size = tl.maximum(0, tl.minimum(RUN, N - pair - RUN))
-    lo = tl.maximum(0, diag - size)
-    hi = tl.minimum(diag, RUN)
-    # The scalar search reads only the two boundary keys. Ties prefer
-    # the left run so equal values retain their original order.
-    while lo < hi:
-        m = (lo + hi) // 2
-        a = tl.load(K + base + m)
-        b = tl.load(K + base + RUN + diag - m - 1)
-        if DESC:
-            take = _ordered_bits(a) >= _ordered_bits(b)
-        else:
-            take = _ordered_bits(a) <= _ordered_bits(b)
-        lo = tl.where(take, m + 1, lo)
-        hi = tl.where(take, hi, m)
-    tl.store(C + task, lo)
-
-
-@triton.jit
-def _sort_merge_kernel(
-    K,
-    indices_in,
-    C,
-    KO,
-    IO,
-    X,
-    N,
-    RUN,
-    B: tl.constexpr,
-    DESC: tl.constexpr,
-    FINAL: tl.constexpr,
-):
-    TILES = tl.cdiv(N, B)
-    lane = tl.arange(0, B)
-    task = tl.program_id(0)
-    row = (task // TILES).to(tl.int32)
-    tile = (task % TILES).to(tl.int32)
-    start = tile * B
-    pair = start // (2 * RUN) * (2 * RUN)
-    alen = tl.minimum(RUN, N - pair)
-    bs = pair + RUN
-    blen = tl.maximum(0, tl.minimum(RUN, N - bs))
-    diag = start - pair
-    count = tl.minimum(B, alen + blen - diag)
-    a0 = tl.load(C + row.to(tl.int64) * TILES + tile)
-    last = diag + count == alen + blen
-    cached = tl.load(
-        C + row.to(tl.int64) * TILES + tile + 1,
-        (~last) & (tile + 1 < TILES),
-        other=0,
-    )
-    a1 = tl.where(last, alen, cached)
-    b0 = diag - a0
-    na = a1 - a0
-    nb = count - na
-    base = row * N
-    ak = tl.load(K + base + pair + a0 + lane, lane < na, other=0)
-    bk = tl.load(K + base + bs + b0 + lane, lane < nb, other=0)
-    ai = tl.load(indices_in + base + pair + a0 + lane, lane < na, other=0)
-    bi = tl.load(indices_in + base + bs + b0 + lane, lane < nb, other=0)
-    shifted = tl.minimum(tl.maximum(lane - na, 0), B - 1)
-    key = tl.where(
-        lane < na,
-        ak.to(tl.int32, bitcast=True),
-        tl.gather(bk, shifted, 0).to(tl.int32, bitcast=True),
-    )
-    # Gather indices as raw words so they survive without numeric conversions.
-    index = tl.where(
-        lane < na,
-        ai.to(tl.float32, bitcast=True),
-        tl.gather(bi.to(tl.float32, bitcast=True), shifted, 0),
-    )
-    valid = lane < count
-    bits = tl.where(valid, key, -0x00800000 if DESC else 0x7FC00000)
-    # Use the same two stable digits as the initial tiles. Keep this inline
-    # because CANN 9.0 cannot lower a helper returning the permutation tensor.
-    key = bits ^ tl.where(bits < 0, -1, -2147483648)
-    if DESC:
-        key = key ^ -1
-    low = (key & 65535).to(tl.int32) * B + lane
-    first = al.sort((low + 8388608).to(tl.float32, bitcast=True))
-    perm = first.to(tl.int32, bitcast=True) & (B - 1)
-    high = tl.gather(((key >> 16) & 65535).to(tl.float32), perm, 0)
-    code = high.to(tl.int32) * B + lane
-    second = al.sort((code + 8388608).to(tl.float32, bitcast=True))
-    order = second.to(tl.int32, bitcast=True) & (B - 1)
-    perm = tl.gather(perm.to(tl.float32), order, 0).to(tl.int32)
-    ordered = tl.gather(bits.to(tl.float32, bitcast=True), perm, 0)
-    original = tl.gather(index, perm, 0).to(tl.int32, bitcast=True)
-    dest = base + start + lane
-    if FINAL:
-        converted = ordered.to(X.dtype.element_ty).to(KO.dtype.element_ty, bitcast=True)
-        special = ((ordered == 0) | (ordered != ordered)) & valid
-        if tl.sum(special.to(tl.int32), 0) > 0:
-            prior = tl.load(X + base + original, special, other=0).to(
-                converted.dtype, bitcast=True
-            )
-            restored = tl.where(special, prior, converted)
-        else:
-            restored = converted
-        tl.store(KO + dest, restored, valid)
-        tl.store(IO + dest, original.to(tl.int64), valid)
+        # Convert float bits to monotonically sortable uint32 key
+        in_bits = in_val.to(tl.uint32, bitcast=True)
+        sign_mask = tl.full(in_bits.shape, 0x80000000, dtype=tl.uint32)
+        sortable_key = tl.where(
+            (in_bits & sign_mask) != 0, ~in_bits, in_bits ^ sign_mask
+        )
     else:
-        tl.store(KO + dest, ordered, valid)
-        tl.store(IO + dest, original, valid)
+        mask_val = _get_iinfo_val(in_ptr.dtype.element_ty, return_max=not DESCENDING)
+        in_val = tl.load(in_ptr, mask=mask, other=mask_val).to(tl.int32)
 
+        # For signed int32, flip MSB to get monotonically sortable uint32 key
+        in_bits = in_val.to(tl.uint32, bitcast=True)
+        sign_mask = tl.full(in_bits.shape, 0x80000000, dtype=tl.uint32)
+        sortable_key = in_bits ^ sign_mask
 
-@libentry()
-@triton.jit
-def sort_gather_kernel(
-    inp,
-    indices,
-    out,
-    TOTAL: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    INDEX_STRIDES: tl.constexpr,
-    DIM: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    for start in range(tl.program_id(0) * BLOCK, TOTAL, tl.num_programs(0) * BLOCK):
-        offsets = start + tl.arange(0, BLOCK)
-        valid = offsets < TOTAL
-        remaining = offsets.to(tl.int64)
-        source = tl.full((BLOCK,), 0, tl.int64)
-        index_offset = tl.full((BLOCK,), 0, tl.int64)
-        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-            coordinate = remaining % SHAPE[axis]
-            remaining = remaining // SHAPE[axis]
-            index_offset += coordinate * INDEX_STRIDES[axis]
-            if axis != DIM:
-                source += coordinate * STRIDES[axis]
-        index = tl.load(indices + index_offset, valid, other=0)
-        if len(SHAPE) > 0:
-            source += index * STRIDES[DIM]
-        value = tl.load(inp + source, valid, other=0)
-        tl.store(out + offsets, value, valid)
+    # XOR MSB so that unsigned key ordering matches signed int32 ordering
+    # (required because tl.sort on Ascend uses signed comparison for int64)
+    adjusted_key = (sortable_key ^ sign_mask).to(tl.int32)
 
-
-@libentry()
-@triton.jit
-def _sort_singleton_kernel(
-    X,
-    Y,
-    I,
-    TOTAL: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    start = tl.program_id(0) * BLOCK
-    offsets = start + tl.arange(0, BLOCK)
-    # Write both halves of each zero INT64 index contiguously.
-    words = 2 * start + tl.arange(0, 2 * BLOCK)
-    if len(SHAPE) == 0 and TOTAL % BLOCK == 0:
-        value = tl.load(X + offsets)
-        tl.store(I + words, 0)
-        tl.store(Y + offsets, value)
+    # Pack (key, index) into a single int64 so tl.sort handles both.
+    # For descending, negate the index so that ties break by smaller
+    # original index (matching torch.sort convention).
+    if DESCENDING:
+        idx_val = (BLOCK_SIZE - 1 - cols).to(tl.int32)
     else:
-        remaining = offsets.to(tl.int64)
-        source = tl.full((BLOCK,), 0, tl.int64)
-        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-            source += remaining % SHAPE[axis] * STRIDES[axis]
-            remaining = remaining // SHAPE[axis]
-        value = tl.load(X + source, offsets < TOTAL, other=0)
-        tl.store(Y + offsets, value, offsets < TOTAL)
-        tl.store(I + words, 0, words < 2 * TOTAL)
+        idx_val = cols.to(tl.int32)
 
+    packed = (adjusted_key.to(tl.int64) << 32) | (idx_val.to(tl.int64) & 0xFFFFFFFF)
 
-@lru_cache(maxsize=1)
-def _tle_long_sort():
-    # CANN 9.0 can import the TLE package but cannot lower hivm.hir.custom.
-    # Load the optional kernels only on a compatible stack.
-    try:
-        from packaging.version import Version
-        from torch_npu.utils import get_cann_version
+    sorted_packed = tl.sort(packed, dim=0, descending=DESCENDING)
 
-        if Version(get_cann_version(module="CANN")) < Version("9.2.1"):
-            return None
-        import triton.experimental.tle as tle_api
+    # Unpack
+    sorted_key_i32 = (sorted_packed >> 32).to(tl.int32)
+    sorted_index_raw = (sorted_packed & 0xFFFFFFFF).to(tl.int64)
 
-        if not tle_api.is_tle_supported(
-            ("dsa.alloc", "dsa.copy", "dsa.subview", "dsa.to_tensor")
-        ):
-            return None
+    if DESCENDING:
+        sorted_index = (BLOCK_SIZE - 1 - sorted_index_raw).to(tl.int64)
+    else:
+        sorted_index = sorted_index_raw
 
-        from ._sort_tle import sort_long_rows
+    # Recover original value from sortable key
+    recovered_sortable = sorted_key_i32.to(tl.uint32) ^ sign_mask
+    if IS_FLOAT:
+        recovered_bits = tl.where(
+            (recovered_sortable & sign_mask) != 0,
+            recovered_sortable ^ sign_mask,
+            ~recovered_sortable,
+        )
+        sorted_val = recovered_bits.to(tl.float32, bitcast=True)
+    else:
+        recovered_bits = recovered_sortable ^ sign_mask
+        sorted_val = recovered_bits.to(tl.int32, bitcast=True)
 
-        return sort_long_rows
-    except (
-        ImportError,
-        AttributeError,
-        OSError,
-        RuntimeError,
-        TypeError,
-        ValueError,
-    ) as exc:
-        logger.debug("Ascend TLE sort unavailable: %s", exc)
-        return None
+    tl.store(out_ptr, sorted_val, mask=mask)
+    tl.store(out_index_ptr, sorted_index, mask=mask)
 
 
 def sort(inp, dim=-1, descending=False):

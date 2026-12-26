@@ -104,6 +104,11 @@ def output_counts_impl(
 
 
 @libentry()
+@triton.autotune(
+    configs=[triton.Config({"multibuffer": MB}) for MB in [True, False]],
+    key=['tiles_per_cta', 'tile_size'],
+)
+@triton.heuristics({"num_warps": lambda args: 8 if args['tiles_per_cta'] == 1 else 32})
 @triton.jit
 def output_counts_kernel(
     idx_ptr: tl.tensor,
@@ -215,18 +220,19 @@ def global_cumsum_consecutive_impl(
     # load data
     data = tl.load(data_ptr + i0, mask=mask)
 
-    # load tile_sum for previous tiles
-    p = tl.arange(0, next_power_global_ctas_num)
-    pre_tile_sum_mask = (
-        (p >= global_pid - ctas_num)
-        & (p < global_pid)
-        & (p >= 0)
-        & (p < global_ctas_num)
-    )
-    pre_tile_sum = tl.load(tile_sum_ptr + p, mask=pre_tile_sum_mask, other=0)
-
-    # cumsum within tile
-    total += tl.sum(pre_tile_sum)
+    # load tile_sum for previous tiles in chunks to avoid ub overflow
+    pre_sum = tl.zeros([1], dtype=tl.int64)
+    for chunk_start in range(0, next_power_global_ctas_num, 8192):
+        cp = chunk_start + tl.arange(0, 8192)
+        chunk_mask = (
+            (cp >= global_pid - ctas_num)
+            & (cp < global_pid)
+            & (cp >= 0)
+            & (cp < global_ctas_num)
+        )
+        chunk_tile_sum = tl.load(tile_sum_ptr + cp, mask=chunk_mask, other=0)
+        pre_sum += tl.sum(chunk_tile_sum)
+    total += pre_sum
     ne_result = tl.load(ne_result_ptr + i0, mask=mask)
     ne_result_i1 = ne_result.to(tl.int1)
     ne_result_i32 = ne_result.to(tl.int32)
@@ -262,6 +268,12 @@ def global_cumsum_consecutive_impl(
 
 
 @libentry()
+@triton.autotune(
+    configs=[triton.Config({"multibuffer": MB}) for MB in [True, False]],
+    key=['one_tile_per_cta', 'tile_size'],
+    restore_value=['tile_sum_ptr'],
+)
+@triton.heuristics({"num_warps": lambda args: 8 if args['tiles_per_cta'] == 1 else 32})
 @triton.jit
 def global_cumsum_consecutive_kernel(
     ne_result_ptr: tl.tensor,
@@ -374,7 +386,6 @@ def simple_unique_consecutive_flat(
                 num_tasks=out_size,
                 tiles_per_cta=1,
                 tile_size=triton.next_power_of_2(out_size),
-                num_warps=8,
             )
 
     return data_out.narrow(0, 0, out_size), inverse_indices, counts
@@ -388,7 +399,7 @@ def large_unique_consecutive_flat(
     """Handle larger inputs with multi-kernel approach."""
     num_tasks = data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
-    tile_size = min(8192, next_power_num_tasks)
+    tile_size = min(4096, next_power_num_tasks)
     global_ctas_num = triton.cdiv(num_tasks, tile_size)
 
     if global_ctas_num <= 8192:
@@ -448,7 +459,6 @@ def large_unique_consecutive_flat(
             one_tile_per_cta=tiles_per_cta == 1,
             return_inverse=return_inverse,
             return_counts=return_counts,
-            num_warps=num_warps,
         )
         out_size = int(tile_sum[-1].item())
 
@@ -463,7 +473,6 @@ def large_unique_consecutive_flat(
                 out_size,
                 tiles_per_cta,
                 tile_size,
-                num_warps=num_warps,
             )
 
     return data_out.narrow(0, 0, out_size), inverse_indices, counts

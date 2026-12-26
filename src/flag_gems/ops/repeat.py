@@ -79,6 +79,16 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("import triton")
     code.writeline("from triton import language as tl")
     code.newline()
+    code.writeline("# tile_size sets the tl.arange width of every load/store and the grid-stride")
+    code.writeline("# step; it is the only constexpr that changes the generated code. A rank-R")
+    code.writeline("# kernel keeps R tile-sized temporaries on the VF stack, so wide tiles fail")
+    code.writeline("# to compile at high rank on some triton/CANN versions (triton 3.6: rank 4")
+    code.writeline("# overflows 8192 B above tile_size 64). Sweeping the range and letting the")
+    code.writeline("# autotuner drop the configs that fail to compile keeps this version-agnostic.")
+    code.writeline("_REPEAT_AUTOTUNE_CONFIGS = [")
+    code.writeline("    triton.Config({'tile_size': ts}) for ts in (32, 64, 128, 256, 512)")
+    code.writeline("]")
+    code.newline()
     code.writeline("from flag_gems.runtime import torch_device_fn")
     code.writeline("from flag_gems.utils.shape_utils import volume")
     code.writeline("from flag_gems.utils.libentry import libentry")
@@ -171,16 +181,16 @@ def generate_destination_passing_repeat_wrapper(
             code.writeline("num_tasks = volume(shape)")
 
         if rank > 0:
-            code.writeline("tile_size = min(512, triton.next_power_of_2(num_tasks))")
             code.writeline("num_warps = 4")
-            code.writeline("num_ctas = min(65535, triton.cdiv(num_tasks, tile_size))")
+            # grid must follow the tile_size the autotuner picks; LibEntry merges
+            # the chosen config.kwargs into meta before calling this lambda.
             code.writeline(
-                "tiles_per_cta = triton.cdiv(num_tasks, tile_size * num_ctas)"
+                "grid = lambda meta: (min(65535, triton.cdiv(num_tasks, meta['tile_size'])), 1, 1)"
             )
         else:
             code.writeline("num_warps = 1")
             code.writeline("num_ctas = 1")
-        code.writeline("grid = (num_ctas, 1, 1)")
+            code.writeline("grid = (num_ctas, 1, 1)")
         code.newline()
 
         # input strides for each input tensor w.r.t. the task index space
@@ -217,10 +227,14 @@ def generate_destination_passing_repeat_wrapper(
                     f"{in_shape_args}, # task indexing space used when input and ouput tensor has different shape"
                 )
                 code.writeline("num_tasks, # num tasks")
-                code.writeline("tiles_per_cta=tiles_per_cta, # tiles_per_cta")
-                code.writeline("tile_size=tile_size,")
-                code.writeline("one_tile_per_cta=tiles_per_cta==1,")
-            code.writeline("num_warps=num_warps,")
+            else:
+                # rank == 0 is not autotuned (it has no tile_size/num_tasks args),
+                # so num_warps must be passed here. For rank > 0 the autotuner
+                # injects it and passing it again raises TypeError.
+                code.writeline("num_warps=num_warps,")
+            code.writeline(
+                "bisheng_options='-mllvm --cce-enable-dynamic-misched=true',"
+            )
         code.writeline(")")
 
         # return
@@ -240,6 +254,14 @@ def generate_repeat_kernel(
 
     # the decorators
     code.writeline("@libentry()")
+    if rank > 0:
+        # Key on num_tasks: whether a given tile_size compiles depends on the exact
+        # grid it produces, so a coarser key could hand back a config that fails to
+        # compile for this element count. The candidate list is short, so one tuning
+        # stays cheap.
+        code.writeline(
+            "@triton.autotune(configs=_REPEAT_AUTOTUNE_CONFIGS, key=['num_tasks'])"
+        )
     code.writeline("@triton.jit")
 
     # signature
@@ -274,13 +296,11 @@ def generate_repeat_kernel(
             # number of tasks, used to compute mask
             code.writeline("num_tasks: tl.int64,")
 
-        # tile size & tiles_per_cta, gsl style
+        # tile size, gsl style
         if rank > 0:
-            code.writeline("tiles_per_cta: tl.int64,")
-
+            # tile_size comes from the autotune config; tiles_per_cta and
+            # one_tile_per_cta are derived in-kernel so any tile_size works.
             code.writeline("tile_size: tl.constexpr,")
-
-            code.writeline("one_tile_per_cta: tl.constexpr,")
     code.writeline("):")
 
     with code.indent():
@@ -290,6 +310,10 @@ def generate_repeat_kernel(
         code.writeline(pid_stmt)
 
         code.writeline("num_ctas = ext.num_programs(0)")
+
+        if rank > 0:
+            code.writeline("tiles_per_cta = (num_tasks + tile_size * num_ctas - 1) // (tile_size * num_ctas)")
+            code.writeline("one_tile_per_cta = tiles_per_cta == 1")
 
         # get tid (a.k.a task id)
         tid_stmt = "init_tid = pid * tile_size + tl.arange(0, tile_size)"

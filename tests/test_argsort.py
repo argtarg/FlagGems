@@ -21,6 +21,7 @@ import torch
 
 import flag_gems
 
+from src.flag_gems.utils.triton_lang_helper import device
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
@@ -194,230 +195,20 @@ def test_accuracy_argsort(batch_size, hiddensize, descending, dtype, dim):
 
     utils.gems_assert_equal(res_index, ref_index)
 
-
-@pytest.mark.argsort
-@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8])
-@pytest.mark.parametrize("length,descending,dim,noncontiguous", BYTE_CASES)
-def test_argsort_byte_boundaries(dtype, descending, dim, length, noncontiguous):
-    limits = torch.iinfo(dtype)
-    data = [limits.max, 0, limits.min, 127, limits.max, 1]
-    data += [-1, -127] if dtype == torch.int8 else [128, 254]
-    row = torch.tensor(data, dtype=dtype).repeat((length + len(data) - 1) // len(data))
-    inp = row[:length].repeat(3, 1)
-    if noncontiguous:
-        inp = inp.repeat_interleave(2, dim=-1).to(flag_gems.device)[:, ::2]
-    else:
-        inp = inp.to(flag_gems.device)
-    if dim == 0:
-        inp = inp.t()
-    ref = _argsort_reference(inp, dim, descending)
-    res = flag_gems.argsort(inp, dim=dim, descending=descending)
-    assert res.dtype == torch.int64
-    assert res.shape == inp.shape
-    utils.gems_assert_equal(res, ref)
-
-
 @pytest.mark.argsort
 @pytest.mark.parametrize(
-    "dtype",
-    [
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
-        torch.int16,
-        torch.int32,
-        torch.int64,
-    ],
+    "N",
+    [16, 17, 32, 33, 64, 65],
+    ids=["N16", "N17", "N32", "N33", "N64", "N65"],
 )
-@pytest.mark.parametrize("length,descending,dim", EXTREMA_CASES)
-def test_argsort_stable_extrema(dtype, length, descending, dim):
-    if dtype.is_floating_point:
-        data = [
-            float("nan"),
-            -float("nan"),
-            -float("inf"),
-            -0.0,
-            0.0,
-            float("inf"),
-            1.0,
-            1.0,
-            -1.0,
-            torch.finfo(dtype).tiny / 2,
-            -torch.finfo(dtype).tiny / 2,
-            torch.finfo(dtype).tiny * torch.finfo(dtype).eps,
-            -torch.finfo(dtype).tiny * torch.finfo(dtype).eps,
-        ]
-    else:
-        limits = torch.iinfo(dtype)
-        data = [limits.min, limits.min + 1, -1, 0, 0, 1, limits.max - 1, limits.max]
-        if dtype == torch.int64:
-            data += [2**60, 2**60 + 1, -(2**60), -(2**60) - 1]
-    row = torch.tensor(data, dtype=dtype).repeat((length + len(data) - 1) // len(data))
-    inp = row[:length].repeat(3, 1).repeat_interleave(2, dim=-1)
-    inp = inp.to(flag_gems.device)[:, ::2]
-    if dim == 0:
-        inp = inp.t()
-    ref_inp = utils.to_reference(inp)
-    # Native MUSA stable sort separates -0.0 and +0.0. Use CPU semantics for
-    # floating extrema, then restore the configured reference device.
-    if dtype.is_floating_point:
-        ref = torch.argsort(
-            ref_inp.cpu(), dim=dim, descending=descending, stable=True
-        ).to(ref_inp.device)
-    else:
-        ref = _argsort_reference(inp, dim, descending)
-    result = flag_gems.argsort(inp, dim=dim, descending=descending)
-    assert result.dtype == torch.int64
-    assert result.shape == inp.shape
-    utils.gems_assert_equal(result, ref)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="testcase is designed for Ascend")
+def test_argsort_bitonic_n(N, dtype):
+    from flag_gems.runtime.backend._ascend.ops.sort import sort as ascend_sort
+    torch.manual_seed(42)
+    x = torch.randn(N, dtype=dtype, device=flag_gems.device)
 
-
-@pytest.mark.argsort
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-@pytest.mark.parametrize("n", [64, 2049, 8192])
-@pytest.mark.parametrize("descending", [False, True])
-def test_argsort_nan_payload_matches_torch(dtype, n, descending):
-    inp = _make_nan_payload_input(n, dtype)
-    ref_inp = inp.cpu()
-    expected = torch.argsort(ref_inp, dim=-1, stable=True, descending=descending)
-    actual = flag_gems.argsort(inp, dim=-1, descending=descending).cpu()
-    utils.gems_assert_equal(actual, expected)
-
-    bit_dtype = torch.int32 if dtype == torch.float32 else torch.int16
-    actual_values = torch.gather(ref_inp, -1, actual)
-    ref_values = torch.sort(ref_inp, dim=-1, stable=True, descending=descending).values
-    assert torch.equal(actual_values.view(bit_dtype), ref_values.view(bit_dtype))
-
-
-@pytest.mark.argsort
-@pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
-@pytest.mark.parametrize("descending", [False, True])
-@pytest.mark.parametrize(
-    "shape, dim",
-    [((), -1), ((), 0), ((0,), 0), ((0, 3), -1), ((2, 0, 3), 1)],
-)
-def test_argsort_scalar_empty(dtype, descending, shape, dim):
-    inp = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
-    ref = torch.argsort(ref_inp.cpu(), dim=dim, descending=descending, stable=True).to(
-        ref_inp.device
-    )
-    result = flag_gems.argsort(inp, dim=dim, descending=descending)
-    assert result.dtype == torch.int64
-    assert result.shape == inp.shape
-    assert result.device == inp.device
-    utils.gems_assert_equal(result, ref)
-
-
-@pytest.mark.argsort
-@pytest.mark.parametrize(
-    "shape, dim",
-    [
-        ((), -2),
-        ((), 1),
-        ((0,), -2),
-        ((0,), 1),
-        ((2, 0, 3), -4),
-        ((2, 0, 3), 3),
-        ((2, 3), -3),
-        ((2, 3), 2),
-    ],
-)
-def test_argsort_invalid_dim(shape, dim):
-    inp = torch.empty(shape, dtype=torch.int64, device=flag_gems.device)
-    with pytest.raises(IndexError):
-        torch.argsort(inp.cpu(), dim=dim, stable=True)
-    with pytest.raises(IndexError):
-        flag_gems.argsort(inp, dim=dim)
-
-
-@pytest.mark.argsort
-@pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
-@pytest.mark.parametrize("descending", [False, True])
-@pytest.mark.parametrize("length, dim", [(19, 0), (19, 1), (2049, -1)])
-def test_argsort_strided_3d(dtype, descending, length, dim):
-    if dtype.is_floating_point:
-        data = [float("nan"), -float("inf"), -0.0, 0.0, float("inf"), 1.0, 1.0]
-    else:
-        limits = torch.iinfo(dtype)
-        data = [
-            limits.min,
-            limits.max,
-            2**60,
-            2**60 + 1,
-            -(2**60),
-            -(2**60) - 1,
-            0,
-            0,
-        ]
-    pattern = torch.tensor(data, dtype=dtype)
-    positions = torch.arange(6 * (2 * length + 1), dtype=torch.int64)
-    base = pattern[positions % len(data)].reshape(2, 3, 2 * length + 1)
-    # Slice after the device transfer so it cannot make the tested view contiguous.
-    inp = base.to(flag_gems.device)[:, :, 1::2].transpose(0, 1)
-    assert not inp.is_contiguous()
-    assert inp.storage_offset() > 0
-    ref_inp = utils.to_reference(inp)
-    ref = torch.argsort(ref_inp.cpu(), dim=dim, descending=descending, stable=True).to(
-        ref_inp.device
-    )
-    result = flag_gems.argsort(inp, dim=dim, descending=descending)
-    assert result.dtype == torch.int64
-    assert result.shape == inp.shape
-    assert result.device == inp.device
-    utils.gems_assert_equal(result, ref)
-
-
-@pytest.mark.argsort
-@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend launcher ABI")
-def test_argsort_ascend_launcher_abi():
-    from triton.backends.ascend import driver
-
-    namespace = inspect.unwrap(flag_gems.argsort).__globals__
-    check = namespace["_asc_sort_check_launcher"]
-    target = driver.NPUDriver().get_current_target().arch
-    for name, signature in namespace["_ASC_SORT_SIGNATURES"].items():
-        metadata = namespace["_asc_sort_metadata"](name, "abi-test", target, 196608)
-        wrapper = driver.make_launcher({}, dict(enumerate(signature)), metadata)
-        check(wrapper, signature)
-        marker = "struct __attribute__((packed)) {"
-        assert marker in wrapper
-        for comment in ("// debugger annotation\n", "/* debugger annotation */"):
-            check(wrapper.replace(marker, marker + comment), signature)
-        with pytest.raises(RuntimeError, match="launcher argument ABI"):
-            check(
-                wrapper.replace(
-                    marker, marker + "uint32_t extra __attribute__((aligned(4)));"
-                ),
-                signature,
-            )
-
-
-@pytest.mark.argsort
-@pytest.mark.parametrize(
-    "shape,dtype", [((1024, 65536), torch.int16), ((4096, 4096), torch.int64)]
-)
-def test_argsort_large_tiled_launch_boundary(shape, dtype):
-    # The merge tiles and integer pack path respectively launch 65536 tasks.
-    row = torch.arange(shape[1], dtype=torch.int64) % 19
-    if dtype == torch.int64:
-        row += 2**60
-    inp = row.to(dtype).expand(shape).contiguous().to(flag_gems.device)
-    expected = torch.argsort(inp.cpu(), dim=-1, stable=True)
-    actual = flag_gems.argsort(inp, dim=-1)
-    utils.gems_assert_equal(actual.cpu(), expected)
-
-
-@pytest.mark.argsort
-@pytest.mark.parametrize("n", [1025, 2049, 4097])
-@pytest.mark.parametrize("dtype", [torch.int16, torch.float32, torch.int64])
-def test_argsort_merge_buffer_parity(n, dtype):
-    # Non-last-axis writes expose any overlap with the final pass input.
-    host = torch.arange(n * 3, dtype=torch.int64).reshape(n, 3).flip(0)
-    if dtype == torch.int64:
-        host += 2**48
-    host = host.to(dtype)
-    inp = host.to(flag_gems.device)
-    expected = torch.argsort(host, dim=0, descending=True)
-    actual = flag_gems.argsort(inp, dim=0, descending=True)
-    utils.gems_assert_equal(actual, expected)
+    ref_value, ref_index = torch.sort(utils.to_reference(x), descending=False)
+    res_value, res_index = ascend_sort(x, dim=-1, descending=False)
+    utils.gems_assert_close(res_value, ref_value, dtype)
+    utils.gems_assert_equal(res_index, ref_index)

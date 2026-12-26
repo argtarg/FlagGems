@@ -19,9 +19,23 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
-from flag_gems.utils.device_info import get_device_capability
+from flag_gems.runtime import device as _runtime_device
 from flag_gems.utils.triton_version_utils import has_triton_tle
+
+# On Ascend NPU, the Unified Buffer (UB) is limited to 216 KB (1769472 bits).
+# The .trans() on kv_blk doubles its UB footprint, so both BH and BK must be
+# kept small. With BH=16, BK=32: ~131 KB UB (fits 216 KB limit safely).
+_IS_ASCEND = _runtime_device.vendor_name == "ascend"
+
+if _IS_ASCEND:
+    _SPARSE_FWD_CONFIGS = [
+        triton.Config({"BK": 32, "BH": 16}, num_warps=4, num_stages=1),
+    ]
+else:
+    _SPARSE_FWD_CONFIGS = [
+        triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=2),
+        triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=4),
+    ]
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -66,7 +80,7 @@ def _flash_mla_sparse_early_config_prune(configs, named_args, **kwargs):
 
 
 @triton.autotune(
-    configs=_FLASH_MLA_SPARSE_CONFIGS,
+    configs=_SPARSE_FWD_CONFIGS,
     key=["SQ", "HQ", "DQK", "SKV", "TOPK", "HAVE_ATTN_SINK", "HAVE_TOPK_LENGTH"],
     prune_configs_by={"early_config_prune": _flash_mla_sparse_early_config_prune},
 )

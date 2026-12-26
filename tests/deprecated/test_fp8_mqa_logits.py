@@ -19,22 +19,64 @@ import torch
 
 import flag_gems
 
-from .. import accuracy_utils as utils
-from .. import conftest as cfg
-from ..accuracy_utils import gems_assert_close
+from . import conftest as cfg
+from .accuracy_utils import gems_assert_close, to_reference
 
 try:
     from vllm.utils.deep_gemm import fp8_mqa_logits
+
+    _VLLM_REF_AVAILABLE = True
 except ImportError:
-    fp8_mqa_logits = None
+    from flag_gems.ops import fp8_mqa_logits
+
+    _VLLM_REF_AVAILABLE = False
 
 
-try:
-    import vllm  # noqa: F401
+def _native_fp8_mqa_logits_ref(
+    q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=True
+):
+    """Native PyTorch reference for fp8_mqa_logits.
 
-    VLLM_AVAILABLE = True
-except ImportError:
-    VLLM_AVAILABLE = False
+    Computes: logits[m, n] = sum_h(ReLU(sum_d(q[m,h,d] * k[n,d]) * k_scale[n])
+                                 * weights[m, h])
+
+    Then if clean_logits, fills positions outside [ks, ke) with -inf.
+    """
+    k_fp8, k_scales = kv
+
+    M, H, D = q.shape
+    N = k_fp8.shape[0]
+
+    q_f = q.to(torch.float32)        # (M, H, D)
+    k_f = k_fp8.to(torch.float32)    # (N, D)
+    k_scale = k_scales.to(torch.float32)  # (N,)
+
+    # dot[m, h, n] = sum_d q[m,h,d] * k[n,d]
+    dot = torch.einsum("mhd,nd->mhn", q_f, k_f)  # (M, H, N)
+
+    # Apply k_scale and ReLU
+    dot = torch.relu(dot * k_scale[None, None, :])  # (M, H, N)
+
+    # Apply per-head weights
+    w = weights.to(torch.float32)  # (M, H)
+    dot = dot * w[:, :, None]  # (M, H, N)
+
+    # Reduce over heads
+    logits = dot.sum(dim=1)  # (M, N)
+
+    if clean_logits:
+        for m in range(M):
+            ks = int(cu_seqlen_ks[m].item())
+            ke = int(cu_seqlen_ke[m].item())
+            mask = torch.zeros(N, dtype=torch.bool, device=logits.device)
+            mask[ks:ke] = True
+            logits[m] = torch.where(
+                mask,
+                logits[m],
+                torch.full((N,), float("-inf"), device=logits.device),
+            )
+
+    return logits
 
 
 FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported else []
@@ -117,10 +159,6 @@ else:
 
 
 @pytest.mark.fp8_mqa_logits
-@pytest.mark.skipif(
-    not RUN_DEVICE_SUITE,
-    reason="requires CUDA with Hopper architecture (SM90+)",
-)
 @pytest.mark.parametrize("clean_logits", [True, False])
 def test_fp8_mqa_logits(clean_logits: bool):
     torch.manual_seed(0)
@@ -144,25 +182,35 @@ def test_fp8_mqa_logits(clean_logits: bool):
     cu_seqlen_ke = torch.tensor(
         [1024, 2048, 3072, 4096], device=device, dtype=torch.int32
     )
-
-    # Build the reference inputs on the reference device: under --ref cpu the
-    # pure-torch formula runs on CPU, while the DeepGEMM reference is CUDA-only.
-    ref_q = utils.to_reference(q)
-    ref_kv = (utils.to_reference(k_fp8), utils.to_reference(k_scales))
-    ref_weights = utils.to_reference(weights)
-    ref_ks = utils.to_reference(cu_seqlen_ks)
-    ref_ke = utils.to_reference(cu_seqlen_ke)
-
-    if DEEPGEMM_AVAILABLE and ref_q.device.type == "cuda":
+    if _VLLM_REF_AVAILABLE:
         ref_out = fp8_mqa_logits(
-            ref_q, ref_kv, ref_weights, ref_ks, ref_ke, clean_logits
+            q, (k_fp8, k_scales), weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits
         )
+
+        with flag_gems.use_gems():
+            res_out = fp8_mqa_logits(
+                q=q,
+                kv=(k_fp8, k_scales),
+                weights=weights,
+                cu_seqlen_ks=cu_seqlen_ks,
+                cu_seqlen_ke=cu_seqlen_ke,
+                clean_logits=clean_logits,
+            )
     else:
-        # vLLM's DeepGEMM reference is not available (or the CPU lane is
-        # requested); use the pure-torch reference instead of skipping the lane.
-        ref_out = _torch_fp8_mqa_logits(
-            ref_q, ref_kv, ref_weights, ref_ks, ref_ke, clean_logits
+        ref_out = _native_fp8_mqa_logits_ref(
+            q, (k_fp8, k_scales), weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits
         )
+        ref_out = to_reference(ref_out)
+
+        with flag_gems.use_gems():
+            res_out = fp8_mqa_logits(
+                q=q,
+                kv=(k_fp8, k_scales),
+                weights=weights,
+                cu_seqlen_ks=cu_seqlen_ks,
+                cu_seqlen_ke=cu_seqlen_ke,
+                clean_logits=clean_logits,
+            )
 
     res_out = flag_gems.fp8_mqa_logits(
         q=q,
@@ -179,10 +227,6 @@ def test_fp8_mqa_logits(clean_logits: bool):
 
 
 @pytest.mark.fp8_mqa_logits
-@pytest.mark.skipif(
-    not RUN_DEVICE_SUITE,
-    reason="requires CUDA with Hopper architecture (SM90+)",
-)
 @pytest.mark.parametrize("M, N", MN_SHAPES)
 @pytest.mark.parametrize("H, D", HD_SHAPES)
 def test_fp8_mqa_logits_param(M: int, N: int, H: int, D: int):
@@ -204,34 +248,35 @@ def test_fp8_mqa_logits_param(M: int, N: int, H: int, D: int):
     for m in range(M):
         cu_seqlen_ks[m] = m * (N // M // 2)
         cu_seqlen_ke[m] = N - (M - m - 1) * (N // M // 2)
-
-    # Build the reference inputs on the reference device: under --ref cpu the
-    # pure-torch formula runs on CPU, while the DeepGEMM reference is CUDA-only.
-    ref_q = utils.to_reference(q)
-    ref_kv = (utils.to_reference(k_fp8), utils.to_reference(k_scales))
-    ref_weights = utils.to_reference(weights)
-    ref_ks = utils.to_reference(cu_seqlen_ks)
-    ref_ke = utils.to_reference(cu_seqlen_ke)
-
-    if DEEPGEMM_AVAILABLE and ref_q.device.type == "cuda":
+    if _VLLM_REF_AVAILABLE:
         ref_out = fp8_mqa_logits(
-            ref_q, ref_kv, ref_weights, ref_ks, ref_ke, clean_logits
-        )
-    else:
-        # vLLM's DeepGEMM reference is not available (or the CPU lane is
-        # requested); use the pure-torch reference instead of skipping the lane.
-        ref_out = _torch_fp8_mqa_logits(
-            ref_q, ref_kv, ref_weights, ref_ks, ref_ke, clean_logits
+            q, (k_fp8, k_scales), weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits
         )
 
-    res_out = flag_gems.fp8_mqa_logits(
-        q=q,
-        kv=(k_fp8, k_scales),
-        weights=weights,
-        cu_seqlen_ks=cu_seqlen_ks,
-        cu_seqlen_ke=cu_seqlen_ke,
-        clean_logits=clean_logits,
-    )
+        with flag_gems.use_gems():
+            res_out = fp8_mqa_logits(
+                q=q,
+                kv=(k_fp8, k_scales),
+                weights=weights,
+                cu_seqlen_ks=cu_seqlen_ks,
+                cu_seqlen_ke=cu_seqlen_ke,
+                clean_logits=clean_logits,
+            )
+    else:
+        ref_out = _native_fp8_mqa_logits_ref(
+            q, (k_fp8, k_scales), weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits
+        )
+        ref_out = to_reference(ref_out)
+
+        with flag_gems.use_gems():
+            res_out = fp8_mqa_logits(
+                q=q,
+                kv=(k_fp8, k_scales),
+                weights=weights,
+                cu_seqlen_ks=cu_seqlen_ks,
+                cu_seqlen_ke=cu_seqlen_ke,
+                clean_logits=clean_logits,
+            )
 
     gems_assert_close(
         res_out, ref_out, res_out.dtype, equal_nan=True, atol=5e-2, reduce_dim=1

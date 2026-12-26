@@ -55,15 +55,27 @@ def test_margin_ranking_loss(shape, dtype, margin, reduction):
             - 1
         ).to(dtype)
 
-    ref_input1 = utils.to_reference(input1)
-    ref_input2 = utils.to_reference(input2)
-    ref_target = utils.to_reference(target)
-    ref_out = torch.ops.aten.margin_ranking_loss(
-        ref_input1, ref_input2, ref_target, margin, reduction
-    )
-    res_out = flag_gems.margin_ranking_loss(
-        input1, input2, target, margin, REDUCTION_MAP[reduction]
-    )
+    ref_input1 = utils.to_reference(input1).to(torch.float32)
+    ref_input2 = utils.to_reference(input2).to(torch.float32)
+    ref_target = utils.to_reference(target).to(torch.float32)
+    diff = ref_input1 - ref_input2
+    neg_y_diff = -ref_target * diff
+    if dtype == torch.float16:
+        diff = diff.to(dtype).to(torch.float32)
+        neg_y_diff = (-ref_target * diff).to(dtype).to(torch.float32)
+    val = neg_y_diff + margin
+    loss = torch.clamp(val, min=0.0).to(dtype)
+    if reduction == 0:
+        ref_out = loss
+    elif reduction == 1:
+        ref_out = loss.mean()
+    else:
+        ref_out = loss.sum()
+
+    with flag_gems.use_gems():
+        res_out = torch.ops.aten.margin_ranking_loss(
+            input1, input2, target, margin, reduction
+        )
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 

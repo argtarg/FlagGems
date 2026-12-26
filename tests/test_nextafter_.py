@@ -30,6 +30,8 @@ if flag_gems.runtime.device.support_fp64:
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", NEXTAFTER_DTYPES)
 def test_nextafter_(shape, dtype):
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     # Test nextafter_: returns the next representable value from x toward y
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
@@ -52,6 +54,8 @@ def test_nextafter_(shape, dtype):
 @pytest.mark.parametrize("dtype", NEXTAFTER_DTYPES)
 def test_nextafter_zero_boundary(dtype):
     """Test +0/-0 crossing: +0 toward -inf => -0, -0 toward +inf => min pos subnormal."""
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     # +0.0 toward -1.0 should produce -0.0
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
@@ -87,6 +91,8 @@ def test_nextafter_zero_boundary(dtype):
 @pytest.mark.parametrize("dtype", NEXTAFTER_DTYPES)
 def test_nextafter_nan(dtype):
     """Test nextafter_ with NaN inputs: IEEE 754 requires NaN propagation."""
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     # nextafter(NaN, 1.0) => NaN
     x_nan = torch.tensor(
         [float("nan"), 1.0, 2.0, float("nan")], dtype=dtype, device=flag_gems.device
@@ -122,8 +128,8 @@ def test_nextafter_nan(dtype):
 @pytest.mark.parametrize("dtype", NEXTAFTER_DTYPES)
 def test_nextafter_inf(dtype):
     """Test nextafter_ with Inf inputs."""
-    if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
-        pytest.skip("Issue #5253: Not supported")
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     x = torch.tensor(
         [1.0, float("inf"), float("-inf"), 0.0], dtype=dtype, device=flag_gems.device
     )
@@ -179,8 +185,8 @@ def test_nextafter_finfo_extremes():
 @pytest.mark.parametrize("dtype", NEXTAFTER_DTYPES)
 def test_nextafter_scalar_y(dtype):
     """Test nextafter_ with tensor x and 0-dim tensor y (tests tensor-scalar kernel path)."""
-    if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
-        pytest.skip("Issue #5253: Not supported")
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     x = torch.randn(16, dtype=dtype, device=flag_gems.device)
     scalar_y = torch.tensor(0.5, dtype=dtype, device=flag_gems.device)
 
@@ -197,6 +203,8 @@ def test_nextafter_scalar_y(dtype):
 @pytest.mark.parametrize("dtype", NEXTAFTER_DTYPES)
 def test_nextafter_scalar_x(dtype):
     """Test nextafter_ with scalar x: this goes through Python numpy path."""
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     # When x is a scalar Python float, nextafter_ falls back to numpy.nextafter
     # and returns a tensor (consistent with torch op signature)
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
@@ -224,6 +232,8 @@ def test_nextafter_scalar_x(dtype):
 @pytest.mark.parametrize("dtype", NEXTAFTER_DTYPES)
 def test_nextafter_scalar_nan_y(dtype):
     """Test nextafter_ with tensor x and NaN 0-dim tensor y."""
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     x = torch.ones(8, dtype=dtype, device=flag_gems.device)
     scalar_y = torch.tensor(float("nan"), dtype=dtype, device=flag_gems.device)
 
@@ -242,8 +252,8 @@ def test_nextafter_scalar_nan_y(dtype):
 @pytest.mark.parametrize("dtype", NEXTAFTER_DTYPES)
 def test_nextafter_scalar_inf_y(dtype):
     """Test nextafter_ with tensor x and Inf 0-dim tensor y."""
-    if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
-        pytest.skip("Issue #5253: Not supported")
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     x = torch.ones(8, dtype=dtype, device=flag_gems.device)
     scalar_y = torch.tensor(float("inf"), dtype=dtype, device=flag_gems.device)
 

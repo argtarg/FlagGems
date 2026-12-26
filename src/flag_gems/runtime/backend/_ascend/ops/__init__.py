@@ -644,6 +644,13 @@ from .zero import zero, zero_out
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
+from .atan2 import atan2, atan2_out
+from .fractional_max_pool2d import fractional_max_pool2d_backward
+from .conv_transpose2d import conv_transpose2d
+from .fmod import fmod_scalar, fmod_tensor, fmod_tensor_
+from .hadamard_transform import hadamard_transform_12N, hadamard_transform_20N, hadamard_transform_28N, hadamard_transform_40N
+from .special_bessel_j1 import special_bessel_j1
+
 __all__ = [
     "__ilshift__",
     "_adaptive_avg_pool3d",
@@ -1322,6 +1329,18 @@ __all__ = [
     "zero_out",
     "zeros",
     "zeros_like",
+    "atan2",
+    "atan2_out",
+    "fractional_max_pool2d_backward",
+    "conv_transpose2d",
+    "fmod_scalar",
+    "fmod_tensor",
+    "fmod_tensor_",
+    "hadamard_transform_12N",
+    "hadamard_transform_20N",
+    "hadamard_transform_28N",
+    "hadamard_transform_40N",
+    "special_bessel_j1",
 ]
 
 if native_runtime.get_torch_npu() is not None:

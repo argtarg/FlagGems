@@ -198,195 +198,24 @@ def argmax_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    for task in range(ext.program_id(0), tl.cdiv(M, BLOCK_M) * K, ext.num_programs(0)):
-        pid_m = task // K
-        pid_k = task % K
+    pid_m = ext.program_id(0)
+    pid_k = ext.program_id(1)
 
-        m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
-        dtype = inp.type.element_ty
-        acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
-        min_value = get_dtype_min(dtype)
-        max_values = tl.full([BLOCK_M], dtype=acc_type, value=min_value)
-        argmax_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)
-        for start_n in range(0, N, BLOCK_N):
-            n_offset = start_n + tl.arange(0, BLOCK_N)
-            offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-            mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
-            inp_ptrs = inp + offset
-            inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-            local_max, local_argmax = argmax_reduce(inp_vals, n_offset[None, :], 1)
-            update = (local_max > max_values) | (
-                (local_max != local_max) & (max_values == max_values)
-            )
-            max_values = tl.where(update, local_max, max_values)
-            argmax_values = tl.where(update, local_argmax, argmax_values)
-
-        offset_index = m_offset * K + pid_k
-        out_index_ptrs = out_index + offset_index
-        mask1 = m_offset < M
-        tl.store(out_index_ptrs, argmax_values, mask=mask1)
-
-
-@triton.jit
-def _first_max(values, AXIS: tl.constexpr):
-    # Indexed max on Ascend prefers +0 over -0. Keep equal zeros tied.
-    if values.dtype == tl.bfloat16:
-        values = values.to(tl.float32)
-    values = tl.where(values == 0, tl.full((), 0, values.dtype), values)
-    return tl.argmax(values, AXIS, tie_break_left=True)
-
-
-@triton.jit
-def _group_max(inp, start, B: tl.constexpr, G: tl.constexpr):
-    x = tl.load(inp + start + tl.arange(0, B))
-    if x.dtype == tl.bfloat16:
-        x = x.to(tl.float32)
-    return tl.reduce(tl.reshape(x, (B // G, G)), 1, argmax_maximum_nan)
-
-
-@libentry()
-@triton.jit
-def _argmax_groups_kernel(
-    inp, partial, SIZE: tl.constexpr, B: tl.constexpr, G: tl.constexpr
-):
-    for pid in range(tl.program_id(0), SIZE // B, tl.num_programs(0)):
-        values = _group_max(inp, pid * B, B, G)
-        tl.store(partial + pid * (B // G) + tl.arange(0, B // G), values)
-
-
-@libentry()
-@triton.jit
-def _argmax_grouped_rows_kernel(
-    inp,
-    partial,
-    out,
-    N: tl.constexpr,
-    R: tl.constexpr,
-    G: tl.constexpr,
-    SPLIT: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    # Groups and lanes are contiguous. The first winning group contains
-    # the first winning lane, including for ties between propagated NaNs.
-    if SPLIT:
-        maxima = tl.load(partial + pid * (N // G) + tl.arange(0, N // G))
-        start = _first_max(maxima, 0) * G
-        x = tl.load(inp + pid * N + start + tl.arange(0, G))
-        tl.store(out + pid, start + _first_max(x, 0))
-    else:
-        maxima = _group_max(inp, pid * R * N, R * N, G)
-        groups = tl.reshape(maxima, (R, N // G))
-        starts = _first_max(groups, 1) * G
-        rows = pid * R + tl.arange(0, R)
-        x = tl.load(
-            inp + rows[:, None] * N + starts[:, None] + tl.arange(0, G)[None, :]
-        )
-        tl.store(out + rows, starts + _first_max(x, 1))
-
-
-def _argmax_grouped_rows(inp, out, rows, n):
-    # A full tile stays in UB. Longer rows spill just one maximum per group.
-    block = 32768 if inp.dtype == torch.float16 else 16384
-    split = n >= block
-    group = 512 if split else (128 if inp.dtype == torch.float16 else 256)
-    batch = max(1, block // n)
-    partial = None
-    if split:
-        partial = torch.empty(
-            (rows, n // group),
-            device=inp.device,
-            dtype=torch.float16 if inp.dtype == torch.float16 else torch.float32,
-        )
-        programs = min(32768, inp.numel() // block)
-        _argmax_groups_kernel[(programs,)](inp, partial, inp.numel(), block, group)
-    _argmax_grouped_rows_kernel[(rows // batch,)](
-        inp, partial, out, n, batch, group, split
-    )
-
-
-@libentry()
-@triton.jit
-def argmax_row_kernel(
-    inp,
-    out,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    for task in range(ext.program_id(0), tl.cdiv(M, BLOCK_M), ext.num_programs(0)):
-        rows = task * BLOCK_M + tl.arange(0, BLOCK_M)
-        cols = tl.arange(0, BLOCK_N)
-        dtype = inp.type.element_ty
-        values = tl.load(
-            inp + rows[:, None] * N + cols[None, :],
-            (rows[:, None] < M) & (cols[None, :] < N),
-            get_dtype_min(dtype),
-        )
-        if dtype == tl.float16:
-            idx = _first_max(values, 1)
-        else:
-            _, idx = argmax_reduce(values, cols[None, :], 1)
-        tl.store(out + rows, idx.to(tl.int64), rows < M)
-
-
-@libentry()
-@triton.jit
-def argmax_strided_kernel(
-    inp,
-    out,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    k_tiles = tl.cdiv(K, BLOCK_K)
-    for task in range(ext.program_id(0), M * k_tiles, ext.num_programs(0)):
-        m = task // k_tiles
-        ks = (task % k_tiles) * BLOCK_K + tl.arange(0, BLOCK_K)
-        ns = tl.arange(0, BLOCK_N)
-        dtype = inp.type.element_ty
-        acc_type = tl.float32 if dtype == tl.bfloat16 else dtype
-        if N <= BLOCK_N:
-            values = tl.load(
-                inp + m * N * K + ns[:, None] * K + ks[None, :],
-                (ns[:, None] < N) & (ks[None, :] < K),
-                get_dtype_min(dtype),
-            )
-            _, idx = argmax_reduce(values, ns[:, None], 0)
-            tl.store(out + m * K + ks, idx.to(tl.int64), ks < K)
-        else:
-            best = tl.full((BLOCK_K,), get_dtype_min(dtype), acc_type)
-            best_idx = tl.full((BLOCK_K,), 0, tl.int32)
-            for start in range(tl.cdiv(N, BLOCK_N)):
-                nr = start * BLOCK_N + ns
-                values = tl.load(
-                    inp + m * N * K + nr[:, None] * K + ks[None, :],
-                    (nr[:, None] < N) & (ks[None, :] < K),
-                    get_dtype_min(dtype),
-                )
-                val, idx = argmax_reduce(values, nr[:, None], 0)
-                update = (val > best) | ((val != val) & (best == best))
-                best = tl.where(update, val, best)
-                best_idx = tl.where(update, idx, best_idx)
-            tl.store(out + m * K + ks, best_idx.to(tl.int64), ks < K)
-
-
-@libentry()
-@triton.jit
-def argmax_stream_kernel(
-    inp, out, M: tl.constexpr, N: tl.constexpr, B: tl.constexpr, R: tl.constexpr
-):
-    for task in range(ext.program_id(0), tl.cdiv(M, R), ext.num_programs(0)):
-        row = task * R + tl.arange(0, R)
-        lane = tl.arange(0, B)
-        dtype = inp.dtype.element_ty
-        vals = tl.load(
-            inp + row[:, None].to(tl.int64) * N + lane[None, :],
-            (row[:, None] < M) & (lane[None, :] < N),
-            get_dtype_min(dtype),
+    dtype = inp.type.element_ty
+    acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
+    min_value = get_dtype_min(dtype)
+    max_values = tl.full([BLOCK_M], dtype=acc_type, value=min_value)
+    argmax_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)
+    for start_n in range(0, N, BLOCK_N):
+        n_offset = start_n + tl.arange(0, BLOCK_N)
+        offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
+        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+        inp_ptrs = inp + offset
+        inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
+        local_max, local_argmax = tl.max(
+            inp_vals, 1, return_indices=True, return_indices_tie_break_left=True
         )
         if dtype == tl.bfloat16:
             vals = vals.to(tl.float32)
@@ -485,6 +314,8 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
                 block_size,
             )
             argmax_kernel_2[(1, 1, 1)](mid_value, mid_index, out, mid_size, block_mid)
+        if keepdim:
+            out = out.reshape([1] * inp.ndim)
         return out
     else:
         assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"

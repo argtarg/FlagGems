@@ -43,34 +43,7 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
-_BLOCK = 1024
-_NUM_WARPS = 1
-_MAX_GRID = 65535
-# Large launches: fat tiles + a small persistent grid.  Program count costs
-# ~0.46us each on this backend, so one tile per program is a huge overhead once
-# the tensor is big; ~16 tiles per program measures far better.
-_BLOCK_BIG = 4096  # 16384 with nw=1 fails to compile here (PassManager)
-_BIG_TOTAL = 1 << 20
-_TARGET_ITERS = 16
-_MIN_PROGRAMS = 64
-
-# Safety cap for data-dependent loop bounds (tested degrees are tiny).
-_MAX_STEPS = tl.constexpr(1024)
-
-
-def _pick(numel):
-    """(BLOCK, grid.x) for a launch over `numel` elements."""
-    if numel < _BIG_TOTAL:
-        block = _BLOCK
-        grid = min((numel + block - 1) // block, _MAX_GRID)
-    else:
-        block = _BLOCK_BIG
-        nblocks = (numel + block - 1) // block
-        grid = min(
-            max(_MIN_PROGRAMS, (nblocks + _TARGET_ITERS - 1) // _TARGET_ITERS),
-            _MAX_GRID,
-        )
-    return block, grid
+# Maximum supported polynomial degree (arbitrary but safe bound)
 
 
 @triton.jit
@@ -129,6 +102,14 @@ def _w_flat_kernel(
 
         tl.store(OUT + offs, res, mask=mask)
 
+    # Compute W_k for k >= 2 using recurrence
+    w_km2 = w0
+    w_km1 = w1
+    for k in tl.static_range(2, 101):
+        w_k = 2.0 * x_f32 * w_km1 - w_km2
+        result = tl.where(n_i32 == k, w_k, result)
+        w_km2 = w_km1
+        w_km1 = w_k
 
 @triton.jit
 def _w_strided_kernel(

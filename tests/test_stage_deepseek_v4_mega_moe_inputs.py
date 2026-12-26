@@ -14,7 +14,6 @@
 
 import pytest
 import torch
-
 import flag_gems
 import flag_gems.testing as fg_testing
 from flag_gems import stage_deepseek_v4_mega_moe_inputs
@@ -36,22 +35,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _supports_fp8_staging():
-    if flag_gems.vendor_name == "kunlunxin":
-        # No fp8e4nv dtype in Triton; the kunlunxin override encodes the
-        # bytes with integer ops, so the fp8e4nv capability check does not
-        # apply. The reference runs on CPU under --ref cpu.
+def _supports_fp8e4nv():
+    if flag_gems.device == "cuda":
+        major, _ = torch.cuda.get_device_capability()
+        return major >= 9
+    elif flag_gems.device == "npu":
         return True
-    if flag_gems.vendor_name == "enflame":
-        # Enflame GCU reports a non-Hopper capability from
-        # torch.cuda.get_device_capability (major 4), but the backend does compute
-        # fp8e4m3 (torch.float8_e4m3fn), so the NVIDIA-only SM90 gate must not hide
-        # the fp8e4nv path here. Other vendors keep the original capability check.
-        return True
-    if not torch.cuda.is_available():
+    else:
         return False
-    major, _ = torch.cuda.get_device_capability()
-    return major >= 9
 
 
 def _ceil_to_ue8m0(x: torch.Tensor):
@@ -78,8 +69,7 @@ def _reference_stage_inputs(hidden_states, topk_weights, topk_ids):
     return x_fp8, x_sf, topk_ids.to(torch.int64), topk_weights.clone()
 
 
-def _make_inputs(num_tokens, hidden_size, top_k):
-    device = "cuda"
+def _make_inputs(num_tokens, hidden_size, top_k, device):
     generator = torch.Generator(device=device)
     generator.manual_seed(0)
     hidden_states = (
@@ -118,20 +108,14 @@ def _make_inputs(num_tokens, hidden_size, top_k):
 @pytest.mark.stage_deepseek_v4_mega_moe_inputs
 @pytest.mark.parametrize("num_tokens, hidden_size, top_k", [(1, 128, 1), (7, 256, 8)])
 @pytest.mark.skipif(
-    not _supports_fp8_staging(), reason="requires cuda with fp8e4nv support"
+    not _supports_fp8e4nv(), reason="requires cuda with fp8e4nv support or npu with fp8e4nv support."
 )
 def test_stage_deepseek_v4_mega_moe_inputs_accuracy(num_tokens, hidden_size, top_k):
-    hidden_states, topk_weights, topk_ids = _make_inputs(num_tokens, hidden_size, top_k)
-    # Native KLX cannot convert the FP8 reference. Keep the staged kernel on device.
-    cpu_reference = utils.TO_CPU or flag_gems.vendor_name == "kunlunxin"
-    if cpu_reference:
-        ref_hidden_states = hidden_states.cpu()
-        ref_topk_weights = topk_weights.cpu()
-        ref_topk_ids = topk_ids.cpu()
+    if flag_gems.device == "cuda":
+        device = "cuda"
     else:
-        ref_hidden_states = hidden_states
-        ref_topk_weights = topk_weights
-        ref_topk_ids = topk_ids
+        device = "npu"
+    hidden_states, topk_weights, topk_ids = _make_inputs(num_tokens, hidden_size, top_k, device)
     ref_x, ref_x_sf, ref_topk_idx, ref_topk_weights = _reference_stage_inputs(
         ref_hidden_states, ref_topk_weights, ref_topk_ids
     )
@@ -150,7 +134,7 @@ def test_stage_deepseek_v4_mega_moe_inputs_accuracy(num_tokens, hidden_size, top
         topk_idx_out,
         topk_weights_out,
     )
-    torch.cuda.synchronize()
+    torch.cuda.synchronize() if flag_gems.device == "cuda" else torch.npu.synchronize()
 
     if cpu_reference:
         x_fp8 = x_fp8.view(torch.uint8).cpu()
@@ -167,15 +151,19 @@ def test_stage_deepseek_v4_mega_moe_inputs_accuracy(num_tokens, hidden_size, top
 
 
 @pytest.mark.skipif(
-    not _supports_fp8_staging(), reason="requires cuda with fp8e4nv support"
+    not _supports_fp8e4nv(), reason="requires cuda with fp8e4nv support or npu with fp8e4nv support"
 )
 def test_stage_deepseek_v4_mega_moe_inputs_rejects_bad_hidden_size():
-    hidden_states, topk_weights, topk_ids = _make_inputs(1, 256, 1)
+    if flag_gems.device == "cuda":
+        device = "cuda"
+    else:
+        device = "npu"
+    hidden_states, topk_weights, topk_ids = _make_inputs(1, 256, 1, device)
     bad_hidden_states = hidden_states[:, :129]
     x_fp8 = torch.empty_like(bad_hidden_states, dtype=torch.float8_e4m3fn)
-    x_sf = torch.empty((1, 2), device="cuda", dtype=torch.int32)
-    topk_idx_out = torch.empty((1, 1), device="cuda", dtype=torch.int64)
-    topk_weights_out = torch.empty((1, 1), device="cuda", dtype=torch.float32)
+    x_sf = torch.empty((1, 2), device=device, dtype=torch.int32)
+    topk_idx_out = torch.empty((1, 1), device=device, dtype=torch.int64)
+    topk_weights_out = torch.empty((1, 1), device=device, dtype=torch.float32)
 
     with pytest.raises(ValueError, match="multiple of 128"):
         stage_deepseek_v4_mega_moe_inputs(

@@ -6,84 +6,21 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
-def _canonical_sum_bag_meta(num_bags, bag_sizes_list, device):
-    """Build the canonical offset2bag/bag_size/maximum_indices for mode=0.
+def _build_bag_intermediates(offsets, bag_sizes_list, num_samples, num_bags, device):
+    """Manually build offset2bag, bag_size, maximum_indices.
 
-    For mode=0 (SUM) aten::_embedding_bag returns an empty offset2bag and zero
-    bag_size on CPU (and on Ascend), so the native backward reference raises
-    IndexError. Feeding the canonical metadata built from the bag sizes makes
-    the reference computable and consistent with the FlagGems kernel (same
-    workaround documented in the enflame skip note).
+    Native _embedding_bag may return empty offset2bag on some backends
+    (e.g. NPU), so we compute these intermediates ourselves.
     """
     offset2bag = torch.repeat_interleave(
-        torch.arange(num_bags, dtype=torch.long),
-        torch.tensor(bag_sizes_list, dtype=torch.long),
-    ).to(device)
+        torch.arange(num_bags, device=device),
+        torch.tensor(bag_sizes_list, device=device),
+    )
     bag_size = torch.tensor(bag_sizes_list, dtype=torch.long, device=device)
     maximum_indices = torch.zeros(num_bags, dtype=torch.long, device=device)
     return offset2bag, bag_size, maximum_indices
 
 
-def _native_dense_backward_reference(
-    grad,
-    indices,
-    offset2bag,
-    bag_size,
-    maximum_indices,
-    num_weights,
-    scale_grad_by_freq,
-    mode,
-    per_sample_weights,
-    padding_idx,
-    dtype,
-):
-    """Native aten::_embedding_bag_dense_backward oracle.
-
-    On Ascend (and on Kunlunxin XPU, where the native op also runs the CPU
-    kernel) the float16 / bfloat16 path accumulates in reduced precision and
-    differs by several low-precision ulps from the CUDA fp32-opmath kernel that
-    FlagGems mirrors; the CPU bfloat16 path additionally reorders samples with
-    std::sort, so no fixed-order kernel can match it bit for bit.  Evaluate the
-    reference on CPU in fp32 opmath and cast the result back to ``dtype``;
-    other backends keep the native device reference.
-    """
-    if flag_gems.vendor_name in ("ascend", "kunlunxin"):
-        ref = torch.ops.aten._embedding_bag_dense_backward(
-            grad.cpu().float(),
-            indices.cpu(),
-            offset2bag.cpu(),
-            bag_size.cpu(),
-            maximum_indices.cpu(),
-            num_weights,
-            scale_grad_by_freq,
-            mode,
-            (
-                per_sample_weights.cpu().float()
-                if per_sample_weights is not None
-                else None
-            ),
-            padding_idx,
-        )
-        return ref.to(dtype)
-    return utils.to_reference(
-        torch.ops.aten._embedding_bag_dense_backward(
-            grad,
-            indices,
-            offset2bag,
-            bag_size,
-            maximum_indices,
-            num_weights,
-            scale_grad_by_freq,
-            mode,
-            per_sample_weights,
-            padding_idx,
-        )
-    )
-
-
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
-)
 @pytest.mark.embedding_bag_dense_backward
 @pytest.mark.parametrize("num_bags", [3, 8, 16])
 @pytest.mark.parametrize("embedding_dim", [16, 32])
@@ -129,35 +66,41 @@ def test_embedding_bag_dense_backward(num_bags, embedding_dim, dtype):
     offset2bag, bag_size, maximum_indices = _canonical_sum_bag_meta(
         num_bags, bag_sizes_list, flag_gems.device
     )
-    grad = torch.randn((num_bags, embedding_dim), dtype=dtype, device=flag_gems.device)
+    if flag_gems.vendor_name == "ascend":
+        # Forward pass to get output (offset2bag from native may be empty on NPU)
+        output, _, _, _ = torch.ops.aten._embedding_bag(
+            weight, indices, offsets, False, 0, False, None, False, -1
+        )
 
-    ref_out = _native_dense_backward_reference(
-        grad,
-        indices,
-        offset2bag,
-        bag_size,
-        maximum_indices,
-        num_weights,
-        False,
-        0,
-        None,
-        -1,
-        dtype,
-    )
-    res_out = flag_gems._embedding_bag_dense_backward(
-        grad,
-        indices,
-        offset2bag,
-        bag_size,
-        maximum_indices,
-        num_weights,
-        False,
-        0,
-        None,
-        -1,
+        # Build intermediates manually for backward
+        offset2bag, bag_size, maximum_indices = _build_bag_intermediates(
+            offsets, bag_sizes_list, num_samples, num_bags, flag_gems.device
+        )
+    else:
+        # Forward pass to get offset2bag, bag_size, maximum_indices
+        output, offset2bag, bag_size, maximum_indices = torch.ops.aten._embedding_bag(
+            weight, indices, offsets, False, 0, False, None, False, -1
+        )
+
+    # Compute backward
+    grad = torch.randn_like(output)
+
+    ref_out = utils.to_reference(
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad.float(),
+            indices,
+            offset2bag,
+            bag_size,
+            maximum_indices,
+            num_weights,
+            False,
+            0,
+            None,
+            -1,
+        )
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
 
 
 @pytest.mark.skipif(
@@ -203,33 +146,41 @@ def test_embedding_bag_dense_backward_with_weights(num_bags, embedding_dim, dtyp
     )
     grad = torch.randn((num_bags, embedding_dim), dtype=dtype, device=flag_gems.device)
 
-    ref_out = _native_dense_backward_reference(
-        grad,
-        indices,
-        offset2bag,
-        bag_size,
-        maximum_indices,
-        num_weights,
-        False,
-        0,
-        per_sample_weights,
-        -1,
-        dtype,
-    )
-    res_out = flag_gems._embedding_bag_dense_backward(
-        grad,
-        indices,
-        offset2bag,
-        bag_size,
-        maximum_indices,
-        num_weights,
-        False,
-        0,
-        per_sample_weights,
-        -1,
+    if flag_gems.vendor_name == "ascend":
+        # Forward pass
+        output, _, _, _ = torch.ops.aten._embedding_bag(
+            weight, indices, offsets, False, 0, False, per_sample_weights, False, -1
+        )
+
+        # Build intermediates manually for backward
+        offset2bag, bag_size, maximum_indices = _build_bag_intermediates(
+            offsets, bag_sizes_list, num_samples, num_bags, flag_gems.device
+        )
+    else:
+        # Forward pass
+        output, offset2bag, bag_size, maximum_indices = torch.ops.aten._embedding_bag(
+            weight, indices, offsets, False, 0, False, per_sample_weights, False, -1
+        )
+
+    # Compute backward
+    grad = torch.randn_like(output)
+
+    ref_out = utils.to_reference(
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad.float(),
+            indices,
+            offset2bag,
+            bag_size,
+            maximum_indices,
+            num_weights,
+            False,
+            0,
+            per_sample_weights.float(),
+            -1,
+        )
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
 
 
 @pytest.mark.skipif(
@@ -273,38 +224,38 @@ def test_embedding_bag_dense_backward_mode_sum(num_bags, embedding_dim, dtype):
         device=flag_gems.device,
     )
 
-    # Forward pass with mode=1 (sum)
-    output, offset2bag, bag_size, maximum_indices = torch.ops.aten._embedding_bag(
-        weight, indices, offsets, False, 1, False, None, False, -1
-    )
+    if flag_gems.vendor_name == "ascend":
+        # Forward pass with mode=1 (sum)
+        output, _, _, _ = torch.ops.aten._embedding_bag(
+            weight, indices, offsets, False, 1, False, None, False, -1
+        )
+
+        # Build intermediates manually for backward
+        offset2bag, bag_size, maximum_indices = _build_bag_intermediates(
+            offsets, bag_sizes_list, num_samples, num_bags, flag_gems.device
+        )
+    else:
+        # Forward pass with mode=1 (sum)
+        output, offset2bag, bag_size, maximum_indices = torch.ops.aten._embedding_bag(
+            weight, indices, offsets, False, 1, False, None, False, -1
+        )
 
     # Compute backward
     grad = torch.randn_like(output)
 
-    ref_out = _native_dense_backward_reference(
-        grad,
-        indices,
-        offset2bag,
-        bag_size,
-        maximum_indices,
-        num_weights,
-        False,
-        1,
-        None,
-        -1,
-        dtype,
-    )
-    res_out = flag_gems._embedding_bag_dense_backward(
-        grad,
-        indices,
-        offset2bag,
-        bag_size,
-        maximum_indices,
-        num_weights,
-        False,
-        1,
-        None,
-        -1,
+    ref_out = utils.to_reference(
+        torch.ops.aten._embedding_bag_dense_backward(
+            grad.float(),
+            indices,
+            offset2bag,
+            bag_size,
+            maximum_indices,
+            num_weights,
+            False,
+            1,
+            None,
+            -1,
+        )
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)

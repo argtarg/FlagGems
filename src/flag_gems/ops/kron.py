@@ -239,19 +239,9 @@ def calculate_batch_indices_kernel(
 
     a_store_offset = 2 * offset
     b_store_offset = 2 * offset + 1
+    mask = offset < out_batch0 * out_batch1
     tl.store(batch_indices_ptr + a_store_offset, a_idx, mask=mask)
     tl.store(batch_indices_ptr + b_store_offset, b_idx, mask=mask)
-
-
-def _scalar_mul(a, b):
-    # Scalar/0-dim operands skip the kron kernels and use a plain torch multiply.
-    # For fp16/bf16 the GPU's native multiply is not correctly-rounded, so do the
-    # product in fp32 and round back to the promoted narrow dtype (matches the
-    # kernel path); other dtypes keep their native multiply.
-    out_dtype = torch.promote_types(a.dtype, b.dtype)
-    if out_dtype in (torch.float16, torch.bfloat16):
-        return (a.to(torch.float32) * b.to(torch.float32)).to(out_dtype)
-    return a * b
 
 
 def kron(A, B):
@@ -307,6 +297,7 @@ def kron(A, B):
                 out_batch0,
                 out_batch1,
                 BLOCK_SIZE=indice_tile_size,
+                bisheng_options='-mllvm --cce-enable-dynamic-misched=true',
             )
             grid = lambda meta: (
                 batch_size

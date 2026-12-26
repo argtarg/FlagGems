@@ -91,32 +91,12 @@ def _check_inputs(inp, other, *, self_readonly=False):
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_igamma_(shape, dtype):
-    if dtype == torch.float64 and not utils.fp64_is_supported:
-        pytest.skip("float64 is not supported by this device")
-    if _is_suiyuan_double(torch.empty(0, dtype=dtype, device=flag_gems.device)):
-        if not utils.TO_CPU and all(size != 0 for size in shape):
-            pytest.skip("Enflame native igamma does not compute nonempty Double values")
-        inp = (
-            (torch.rand(shape, dtype=dtype) + 1.0)
-            .reshape(-1)
-            .view(torch.uint8)
-            .to(flag_gems.device)
-            .view(dtype)
-            .reshape(shape)
-        )
-        other = (
-            (torch.rand(shape, dtype=dtype) + 1.0)
-            .reshape(-1)
-            .view(torch.uint8)
-            .to(flag_gems.device)
-            .view(dtype)
-            .reshape(shape)
-        )
-    else:
-        inp = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.0
-        other = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.0
-    ref_inp = _reference_input(inp, clone=True)
-    ref_other = _reference_input(other)
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
+    inp = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.0
+    other = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.0
+    ref_inp = utils.to_reference(inp.clone())
+    ref_other = utils.to_reference(other)
 
     ref_out = ref_inp.igamma_(ref_other)
     with _check_inputs(inp, other):

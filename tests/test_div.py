@@ -24,141 +24,7 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
-@pytest.mark.div_tensor_mode
-@pytest.mark.div_tensor_mode_
-@pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend",
-    reason="Regress the Ascend FP16 tensor floor-division lowering",
-)
-@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-def test_ascend_fp16_floor_tensor_contract(shape):
-    rng = torch.Generator().manual_seed(1249)
-    a = torch.randn(shape, generator=rng).half()
-    b = torch.randn(shape, generator=rng).half()
-    b = torch.where(b == 0, torch.ones_like(b), b)
-    expected = torch.div(a.double(), b.double(), rounding_mode="floor").half()
-    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
-    result = flag_gems.div_mode(x, y, rounding_mode="floor")
-    utils.gems_assert_equal(result, expected, equal_nan=True)
-    result = flag_gems.div_mode_(x, y, rounding_mode="floor")
-    assert result is x
-    utils.gems_assert_equal(result, expected, equal_nan=True)
-
-
-@pytest.mark.div_tensor_mode
-@pytest.mark.div_tensor_mode_
-@pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend",
-    reason="Regress the Ascend FP16 tensor floor-division lowering",
-)
-def test_ascend_fp16_floor_tensor_strided_broadcast():
-    eps = 2.0**-24
-    a = torch.tensor(
-        [
-            [-0.0, 0.0],
-            [0.0, -0.0],
-            [2049 * eps, -2049 * eps],
-            [2.5, -1.0],
-            [1.0, -2.0],
-            [float("inf"), float("nan")],
-            [1.0, -1.0],
-        ],
-        dtype=torch.float16,
-    )
-    b = torch.tensor(
-        [[1.0, -2.0, 3 * eps, float("inf"), -float("inf"), 2.0, -0.0]],
-        dtype=torch.float16,
-    )
-    expected = torch.div(a.T.double(), b.double(), rounding_mode="floor").half()
-    x, y = a.to(flag_gems.device).T, b.to(flag_gems.device)
-    assert not x.is_contiguous()
-    for op in (flag_gems.div_mode, flag_gems.div_mode_):
-        result = op(x, y, rounding_mode="floor")
-        assert (result is x) == (op is flag_gems.div_mode_)
-        utils.gems_assert_equal(result, expected, equal_nan=True)
-        # Equality by value accepts +0.0 for -0.0. Check the sign separately.
-        zero = expected == 0
-        utils.gems_assert_equal(result.cpu().signbit()[zero], expected.signbit()[zero])
-
-
-def _strided_division_view(buffer, layout):
-    if layout == "step":
-        return buffer[:, ::2]
-    if layout == "column":
-        return buffer[:, 3:4]
-    if layout == "transpose":
-        return buffer.t()
-    if layout == "permute":
-        return buffer.permute(2, 0, 1)
-    return buffer[1:4, 3:19:2]
-
-
-STRIDED_DIVISION_SHAPES = [
-    ("step", (3, 16)),
-    ("column", (3, 8)),
-    ("transpose", (3, 8)),
-    ("permute", (2, 3, 8)),
-    ("offset", (4, 20)),
-]
-STRIDED_DIVISION_DTYPES = list(utils.FLOAT_DTYPES)
-if flag_gems.runtime.device.support_fp64:
-    STRIDED_DIVISION_DTYPES.append(torch.float64)
-
-
-@pytest.mark.true_divide_
-@pytest.mark.div_tensor_
-@pytest.mark.div_scalar_
-@pytest.mark.parametrize("api", ["true_divide_", "true_divide_tensor_"])
-@pytest.mark.parametrize("layout,shape", STRIDED_DIVISION_SHAPES)
-@pytest.mark.parametrize("dtype", STRIDED_DIVISION_DTYPES)
-@pytest.mark.parametrize("divisor", [0.7, -2.5])
-@pytest.mark.parametrize(
-    "other_kind", ["python", "scalar_tensor", "singleton", "same_shape", "broadcast"]
-)
-def test_true_divide_inplace_strided_storage(
-    api, layout, shape, dtype, divisor, other_kind, caplog
-):
-    original = torch.arange(1, int(np.prod(shape)) + 1, dtype=torch.float64)
-    original = original.reshape(shape).to(dtype)
-    expected = original.clone()
-    actual = original.to(flag_gems.device)
-    ref_view = _strided_division_view(expected, layout)
-    view = _strided_division_view(actual, layout)
-    assert not view.is_contiguous()
-    metadata = (view.shape, view.stride(), view.storage_offset(), view.data_ptr())
-
-    if other_kind == "python":
-        ref_other = divisor
-        other = divisor
-    else:
-        other_shape = {
-            "scalar_tensor": (),
-            "singleton": (1,) * view.ndim,
-            "same_shape": tuple(view.shape),
-            "broadcast": (1,) * (view.ndim - 1) + (view.shape[-1],),
-        }[other_kind]
-        ref_other = torch.full(other_shape, divisor, dtype=dtype)
-        other = ref_other.to(view.device)
-    ref_view.div_(ref_other)
-    operator = getattr(flag_gems, api)
-    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(operator)):
-        result = operator(view, other)
-    assert f"{utils.gems_log_prefix(operator)} TRUE_DIVIDE_" in caplog.text
-    assert result is view
-    assert (
-        view.shape,
-        view.stride(),
-        view.storage_offset(),
-        view.data_ptr(),
-    ) == metadata
-    assert result.dtype == dtype and result.device == actual.device
-    utils.gems_assert_close(actual.cpu(), expected, dtype)
-
-    selected = torch.zeros(shape, dtype=torch.bool)
-    _strided_division_view(selected, layout).fill_(True)
-    unchanged = actual.cpu()[~selected] == original[~selected]
-    utils.gems_assert_close(unchanged, torch.ones_like(unchanged), torch.bool, atol=0)
-
+IS_ASCEND = flag_gems.vendor_name == "ascend"
 
 # div.Tensor with true_divide
 @pytest.mark.div
@@ -247,6 +113,7 @@ def _skip_ascend_float_floor(rounding_mode, dtype):
 @pytest.mark.div_tensor_mode
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
+@pytest.mark.skipif(IS_ASCEND, reason="Currently, Ascend does not support the high-precision version.")
 def test_div_tensor_mode_float(shape, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     if (
@@ -293,6 +160,7 @@ def test_div_tensor_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.div_tensor_mode_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
+@pytest.mark.skipif(IS_ASCEND, reason="Currently, Ascend does not support the high-precision version.")
 def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     if (
@@ -754,6 +622,7 @@ ROUNDING_MODES = ["trunc", "floor"]
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(IS_ASCEND, reason="Currently, Ascend does not support the high-precision version.")
 def test_div_mode_tensor(shape, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Tensor_mode: div_mode(Tensor, Tensor, rounding_mode=...)
@@ -802,6 +671,7 @@ def test_div_mode_tensor(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(IS_ASCEND, reason="Currently, Ascend does not support the high-precision version.")
 def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Scalar_mode: div_mode(Tensor, scalar, rounding_mode=...)
@@ -850,6 +720,7 @@ def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(IS_ASCEND, reason="Currently, Ascend does not support the high-precision version.")
 def test_div_mode_tensor_(shape, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Tensor_mode: div_mode_(Tensor, Tensor, rounding_mode=...)
@@ -909,6 +780,7 @@ def test_div_mode_tensor_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(IS_ASCEND, reason="Currently, Ascend does not support the high-precision version.")
 def test_div_mode_scalar_(shape, scalar, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Scalar_mode: div_mode_(Tensor, scalar, rounding_mode=...)

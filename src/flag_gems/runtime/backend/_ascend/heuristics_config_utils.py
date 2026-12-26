@@ -307,7 +307,7 @@ def vdot_heur_block_size(args):
 
 
 def mm_heur_even_k(args):
-    return args["K"] % (args["BLOCK_K"] * args["SPLIT_K"]) == 0
+    return args["K"] % (args["BLOCK_K"] * args.get("SPLIT_K", 1)) == 0
 
 
 def post_layer_norm_residual_heur_tile_n(args):
@@ -433,9 +433,35 @@ HEURISTICS_CONFIGS = {
         "BLOCK_SIZE": vdot_heur_block_size,
     },
     "mha_block_16": {
-        "BLOCK_M": lambda args: 16,  # 16
-        "BLOCK_N": lambda args: 16,  # 64
-        "num_warps": lambda args: 4,  # 4
-        "num_stages": lambda args: 3,  # 3
+        "BLOCK_M": lambda args: 16,
+        "BLOCK_N": lambda args: 16,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 1,
+    },
+    # Flash attention varlen configs sized for 216 KB UB limit.
+    # Paged path: load_from_kvcache creates [BLOCK_K, BLOCK_N] int64 offset
+    # arrays (8 bytes/elem). For head_size > 128 (BLOCK_K=256), BLOCK_N=32
+    # makes each offset array 64 KB; two coexisting arrays overflow UB.
+    # With write-level fix (k_offset freed before v_offset), peak is 64 KB,
+    # but combined with bQ+acc_ (96 KB at BLOCK_M=64) it still exceeds 216 KB.
+    # Solution: BLOCK_N=16 when head_size > 128 (offset array = 32 KB).
+    # args[33] is head_size (d) in fwd_params.__slots__.
+    "mha_block_128": {
+        "BLOCK_M": lambda args: 128 if args[33] <= 128 else 32,
+        "BLOCK_N": lambda args: 32 if args[33] <= 128 else 16,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 1,
+    },
+    "mha_block_64": {
+        "BLOCK_M": lambda args: 32 if args[33] > 128 else 64,
+        "BLOCK_N": lambda args: 16 if args[33] > 128 else 32,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 1,
+    },
+    "mha_block_32": {
+        "BLOCK_M": lambda args: 32,
+        "BLOCK_N": lambda args: 16 if args[33] > 128 else 32,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 1,
     },
 }

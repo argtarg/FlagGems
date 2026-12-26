@@ -1076,10 +1076,14 @@ def mul_broadcast_func(a, b, out=None, *, launchers=None, real_output=_real_outp
         raise TypeError("mul expects tensor or scalar inputs")
 
     device = _select_device(a, b)
-    if not _is_accelerator_device(device):
+    if device.type == "cpu":
         if out is not None:
             return torch.ops.aten.mul.out.redispatch(_FALLBACK_KEYSET, a, b, out=out)
-        return torch.ops.aten.mul.Tensor.redispatch(_FALLBACK_KEYSET, a, b)
+        if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+            return torch.ops.aten.mul.Tensor.redispatch(_FALLBACK_KEYSET, a, b)
+        if isinstance(a, torch.Tensor):
+            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, a, b)
+        return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, b, a)
 
     dtype = _result_dtype(a, b)
 
@@ -1239,10 +1243,14 @@ def _launch_complex_generic(
 
 def mul_complex_broadcast_func(a, b, out=None, *, parts=_complex_parts, kernels=None):
     device = _select_device(a, b)
-    if not _is_accelerator_device(device):
+    if device.type == "cpu":
         if out is not None:
             return torch.ops.aten.mul.out.redispatch(_FALLBACK_KEYSET, a, b, out=out)
-        return torch.ops.aten.mul.Tensor.redispatch(_FALLBACK_KEYSET, a, b)
+        if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+            return torch.ops.aten.mul.Tensor.redispatch(_FALLBACK_KEYSET, a, b)
+        if isinstance(a, torch.Tensor):
+            return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, a, b)
+        return torch.ops.aten.mul.Scalar.redispatch(_FALLBACK_KEYSET, b, a)
 
     dtype = _result_dtype(a, b)
     ar, ai = parts(a, device=device, complex_dtype=dtype)

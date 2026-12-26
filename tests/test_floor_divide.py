@@ -26,13 +26,7 @@ IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 device = flag_gems.device
 
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason=(
-        "Ascend floor_divide tests are tracked in the Ascend daily blacklist: "
-        "BiShengIR MLIRCompilationError and NPU FloorDiv AICPU failures"
-    ),
-)
+IS_ASCEND = flag_gems.vendor_name == "ascend"
 
 
 def _random_floor_divide_operand(shape, dtype):
@@ -109,6 +103,7 @@ def test_floor_divide_scalar_tensor(x_dtype, y_dtype):
 @pytest.mark.floor_divide_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.skipif(IS_ASCEND, reason="Currently, Ascend does not support the high-precision version.")
 def test_floor_divide_float(shape, dtype):
     if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
         pytest.skip("Issue #3796: not working")
@@ -134,6 +129,7 @@ def test_floor_divide_float(shape, dtype):
 @pytest.mark.floor_divide_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.skipif(IS_ASCEND, reason="Currently, Ascend does not support the high-precision version.")
 def test_floor_divide_float_(shape, dtype):
     if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
         pytest.skip("Issue #3796: not working")

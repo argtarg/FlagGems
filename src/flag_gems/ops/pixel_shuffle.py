@@ -244,11 +244,7 @@ def _launch_shuffle(input, output, r):
             r,
             H_out,
             W_out,
-            s_q,
-            s_c,
-            s_h,
-            s_w,
-            BLOCK_SIZE=1024,
+            bisheng_options='-mllvm --cce-enable-dynamic-misched=true',
         )
     return output
 

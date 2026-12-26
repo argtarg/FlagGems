@@ -2974,6 +2974,8 @@ _FULL_CONFIG = (
     ),
     ("randperm", randperm),
     ("range", range),
+    ("range.start", range),
+    ("range.step", range),
     ("ravel", ravel),
     (
         "real",

@@ -111,15 +111,17 @@ if not QUICK_MODE:
     ]
 
 
-def is_cuda_available():
+def is_device_available():
     if flag_gems.device != "cuda":
         return False
+    if flag_gems.device == "npu":
+        return True
     major, minor = torch.cuda.get_device_capability()
     sm_version_num = major * 10 + minor
     return sm_version_num >= 90 and sm_version_num < 100
 
 
-CUDA_AVAILABLE = is_cuda_available()
+DEVICE_AVAILABLE = is_device_available()
 
 
 DISPATCH_FUSED_MOE_KERNEL_CONFIGS = [
@@ -132,7 +134,7 @@ DISPATCH_FUSED_MOE_KERNEL_CONFIGS = [
 def _dispatch_fused_moe_kernel_config():
     return {
         "BLOCK_SIZE_M": 16,
-        "BLOCK_SIZE_N": 32,
+        "BLOCK_SIZE_N": 64,
         "BLOCK_SIZE_K": 32,
         "GROUP_SIZE_M": 1,
         "num_warps": 2,
@@ -358,6 +360,68 @@ def _vllm_fused_moe_reference_unusable():
 
 VLLM_FUSED_MOE_REFERENCE_UNUSABLE = _vllm_fused_moe_reference_unusable()
 
+# On non-CUDA backends the vLLM C++ extensions (torch.ops._moe_C, torch.ops._C)
+# are unavailable.  Patch the thin wrappers in vllm._custom_ops with torch-native
+# fallbacks so the vLLM reference path works on Ascend NPU.
+# On CUDA the C++ ops are left untouched.
+if HAS_VLLM_FUSED_MOE and flag_gems.device != "cuda":
+    from vllm import _custom_ops as _ops
+
+    def _check_op(namespace, name):
+        try:
+            getattr(getattr(torch.ops, namespace), name)
+            return True
+        except AttributeError:
+            return False
+
+    if not _check_op("_moe_C", "moe_align_block_size"):
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+            moe_align_block_size_triton,
+        )
+
+        def _moe_align_block_size(
+            topk_ids, num_experts, block_size, sorted_token_ids,
+            expert_ids, num_tokens_post_pad,
+        ):
+            moe_align_block_size_triton(
+                topk_ids, num_experts, block_size,
+                sorted_token_ids, expert_ids, num_tokens_post_pad,
+            )
+
+        _ops.moe_align_block_size = _moe_align_block_size
+
+    if not _check_op("_moe_C", "moe_sum"):
+        def _moe_sum(input, output):
+            output.copy_(input.sum(dim=1))
+
+        _ops.moe_sum = _moe_sum
+
+    if not _check_op("_moe_C", "topk_softmax"):
+        def _topk_softmax(topk_weights, topk_ids, token_expert_indices, gating_output):
+            softmax_out = torch.softmax(gating_output, dim=-1)
+            topk_weights.copy_(softmax_out.gather(1, topk_ids.long()))
+
+        _ops.topk_softmax = _topk_softmax
+
+    # fused_moe.py calls torch.ops._C.silu_and_mul(out, x) and
+    # torch.ops._C.gelu_and_mul(out, x) directly.  Patch the op namespaces
+    # in-place so the calls go through our torch-native fallbacks.
+    if not _check_op("_C", "silu_and_mul"):
+        def _silu_and_mul(out, x):
+            d = x.shape[-1] // 2
+            out.copy_(torch.nn.functional.silu(x[..., :d]) * x[..., d:])
+            return out
+
+        torch.ops._C.silu_and_mul = _silu_and_mul
+
+    if not _check_op("_C", "gelu_and_mul"):
+        def _gelu_and_mul(out, x):
+            d = x.shape[-1] // 2
+            out.copy_(torch.nn.functional.gelu(x[..., :d]) * x[..., d:])
+            return out
+
+        torch.ops._C.gelu_and_mul = _gelu_and_mul
+
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(not HAS_VLLM_FUSED_MOE, reason=VLLM_FUSED_MOE_SKIP_REASON)
@@ -421,8 +485,8 @@ def test_fused_moe_vs_vllm(config, dtype):
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_QUANT_CONFIGS)
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE,
-    reason="FP8 quantization requires NVIDIA Hopper architecture",
+    not DEVICE_AVAILABLE,
+    reason="FP8 quantization requires NVIDIA Hopper architecture or NPU",
 )
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -721,8 +785,8 @@ def torch_w8a8_block_fp8_moe(
 @pytest.mark.parametrize("config", FUSED_MOE_FP8_BLOCKWISE_CONFIGS)
 @pytest.mark.parametrize("block_shape", [[128, 128]])
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE,
-    reason="FP8 blockwise quantization requires NVIDIA Hopper architecture",
+    not DEVICE_AVAILABLE,
+    reason="FP8 blockwise quantization requires NVIDIA Hopper architecture or NPU",
 )
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"

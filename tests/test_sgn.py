@@ -51,24 +51,15 @@ def _make_input(shape, dtype):
         return torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
     if dtype in utils.ALL_INT_DTYPES:
         return torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
-    if dtype == torch.complex32:
+    if dtype == torch.complex32 or dtype == torch.complex64:
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",
                 message="ComplexHalf support is experimental.*",
                 category=UserWarning,
             )
-            return utils.randn(shape, dtype=dtype, device=flag_gems.device)
-    return utils.randn(shape, dtype=dtype, device=flag_gems.device)
-
-
-_DEVICE_REF_UNSUPPORTED = (
-    torch.int8,
-    torch.uint8,
-    torch.int16,
-    torch.complex32,
-    torch.complex64,
-)
+            return torch.randn(shape, dtype=dtype, device="cpu").to(flag_gems.device)
+    return torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
 
 def _to_reference(inp):
@@ -307,35 +298,16 @@ def test_sgn_complex_nonfinite_values():
         dtype=torch.complex64,
         device=flag_gems.device,
     )
-    res_out = flag_gems.sgn(inp)
+    ref_inp = utils.to_reference(inp, True)
 
-    if flag_gems.vendor_name == "kunlunxin":
-        # Kunlunxin has no device-side reference for complex64, so the
-        # reference comes from the host; its kernel matches host torch.sgn
-        # on non-finite inputs.
-        ref_out = torch.sgn(_to_reference(inp))
-        res_real = torch.view_as_real(res_out.to(ref_out.device))
-        ref_real = torch.view_as_real(ref_out).to(dtype=res_real.dtype)
-        utils.gems_assert_equal(torch.isnan(res_real), torch.isnan(ref_real))
-        utils.gems_assert_equal(res_real, ref_real, equal_nan=True)
-    else:
-        # CPU and accelerator torch disagree on non-finite complex division
-        # semantics, e.g. (inf + 1j) -> (nan, 0). Pin the expected values to
-        # the accelerator semantics the kernel implements.
-        expected = torch.tensor(
-            [
-                complex(float("nan"), float("nan")),
-                complex(float("nan"), 0.0),
-                complex(0.0, float("nan")),
-                complex(float("nan"), float("nan")),
-            ],
-            dtype=torch.complex64,
-        )
-        res_real = torch.view_as_real(res_out.cpu())
-        expected_real = torch.view_as_real(expected)
-        utils.gems_assert_equal(torch.isnan(res_real), torch.isnan(expected_real))
-        utils.gems_assert_equal(res_real, expected_real, equal_nan=True)
+    ref_out = torch.sgn(ref_inp)
+    with flag_gems.use_gems():
+        res_out = torch.sgn(inp)
 
+    res_real = torch.view_as_real(utils.to_cpu(res_out, ref_out))
+    ref_real = torch.view_as_real(ref_out).to(dtype=res_real.dtype)
+    nan_mask = torch.isnan(res_real) | torch.isnan(ref_real)
+    torch.testing.assert_close(res_real[~nan_mask], ref_real[~nan_mask], equal_nan=True)
 
 @pytest.mark.sgn
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])

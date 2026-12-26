@@ -30,27 +30,18 @@ try:
     SM90_AVAILABLE = current_platform.has_device_capability(90)
 
 except ImportError:
+    from flag_gems.ops.fp8_paged_mqa_logits import fp8_paged_mqa_logits
     VLLM_AVAILABLE = False
     DEEPGEMM_AVAILABLE = False
     SM90_AVAILABLE = False
 
 import flag_gems
 
-from .. import conftest as cfg
-from ..accuracy_utils import gems_assert_close, to_reference
+from . import conftest as cfg
+from .accuracy_utils import gems_assert_close, to_reference
 
-# The vLLM/DeepGEMM reference kernel is CUDA Hopper only. Vendors listed here
-# are validated against the dequantized torch reference below so that the
-# accuracy cases still run instead of skipping the whole file.
-TORCH_REFERENCE_VENDORS = ("enflame",)
-USE_DEEPGEMM_REFERENCE = (
-    VLLM_AVAILABLE and flag_gems.vendor_name not in TORCH_REFERENCE_VENDORS
-)
-_IS_ENFLAME = flag_gems.vendor_name in TORCH_REFERENCE_VENDORS
-_SKIP_VLLM = not _IS_ENFLAME and not VLLM_AVAILABLE
-_SKIP_CUDA = not _IS_ENFLAME and not torch.cuda.is_available()
-_SKIP_DEEPGEMM = not _IS_ENFLAME and not DEEPGEMM_AVAILABLE
-_SKIP_SM90 = not _IS_ENFLAME and not SM90_AVAILABLE
+device = flag_gems.device
+
 # Shape configs for QUICK_MODE
 if cfg.QUICK_MODE:
     BATCH_NEXTN_SHAPES = [(4, 1)]
@@ -119,60 +110,58 @@ def _build_mask(context_lens, batch_size, next_n, max_model_len, device):
     )
 
 
-def torch_reference_fp8_paged_mqa_logits(
-    q_fp8, kv_cache, weights, context_lens, block_tables, max_model_len
+def _native_fp8_paged_mqa_logits_ref(
+    q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len,
+    clean_logits=True,
 ):
-    """Dequantized torch reference for the paged MQA logits kernel.
+    """Native PyTorch reference for fp8_paged_mqa_logits.
 
-    Runs on the device the inputs live on; the callers on vendors without the
-    CUDA-only DeepGEMM kernel pass CPU tensors.  Every KV entry carries its own
-    fp32 scale in the four bytes trailing the fp8 payload, so the logits are
-    rebuilt as ``sum_h w * relu(scale * k . q)`` over the causal window.
+    Computes: logits[row, pos] = sum_h(ReLU(sum_d(q[row,h,d] * k[pos,d]) * k_scale[pos])
+                                        * weights[row, h])
+
+    Uses paged KV cache with block_table mapping logical blocks to physical blocks.
+    KV cache layout: [num_blocks, block_size, 1, dim+4] uint8 where trailing 4 bytes
+    per token store float32 scale.
     """
-    batch_size, next_n, heads, dim = q_fp8.shape
-    block_size = kv_cache.shape[1]
-    device = q_fp8.device
-    q_float = q_fp8.to(torch.float32)
+    batch_size, next_n, H, D = q_fp8.shape
+    total_rows = batch_size * next_n
+    block_size = kv_cache_fp8.shape[1]
+    dim_plus_4 = kv_cache_fp8.shape[3]
+    assert dim_plus_4 == D + 4
+
+    q_f = q_fp8.reshape(total_rows, H, D).to(torch.float32)
+    w_f = weights.to(torch.float32)
+
     logits = torch.full(
-        (batch_size * next_n, max_model_len),
-        float("-inf"),
-        device=device,
-        dtype=torch.float32,
+        (total_rows, max_model_len), float("-inf"),
+        device=q_fp8.device, dtype=torch.float32,
     )
-    for batch_idx in range(batch_size):
-        context_len = int(context_lens[batch_idx])
-        for next_n_idx in range(next_n):
-            query_pos = context_len - next_n + next_n_idx
-            keep = min(context_len, query_pos + 1)
-            if keep <= 0:
+
+    for row in range(total_rows):
+        batch_idx = row // next_n
+        next_n_idx = row % next_n
+        ctx_len = int(context_lens[batch_idx].item())
+        query_pos = ctx_len - next_n + next_n_idx
+
+        for pos in range(ctx_len):
+            if pos > query_pos:
                 continue
-            positions = torch.arange(keep, device=device)
-            phys_blocks = block_tables[batch_idx, positions // block_size].long()
-            intra_positions = positions % block_size
-            kv_rows = kv_cache[phys_blocks, intra_positions, 0]
-            kv_values = (
-                kv_rows[:, :dim]
-                .contiguous()
-                .view(torch.float8_e4m3fn)
-                .to(torch.float32)
-            )
-            kv_scales = (
-                kv_rows[:, dim : dim + 4].contiguous().view(torch.float32).squeeze(-1)
-            )
-            dots = (kv_values @ q_float[batch_idx, next_n_idx].T) * kv_scales.unsqueeze(
-                1
-            )
-            dots = torch.clamp(dots, min=0.0)
-            row_idx = batch_idx * next_n + next_n_idx
-            logits[row_idx, :keep] = (dots * weights[row_idx].unsqueeze(0)).sum(-1)
+            blk_in_seq = pos // block_size
+            pos_in_blk = pos % block_size
+            phys_blk = int(block_tables[batch_idx, blk_in_seq].item())
+
+            kv_token = kv_cache_fp8[phys_blk, pos_in_blk, 0]  # [D+4] uint8
+            kv_data = kv_token[:D].view(torch.float8_e4m3fn).to(torch.float32)
+            kv_scale = kv_token[D:D + 4].view(torch.float32).item()
+
+            dot = torch.matmul(q_f[row], kv_data)  # [H]
+            score = torch.relu(dot * kv_scale)  # [H]
+            logits[row, pos] = (score * w_f[row]).sum()
+
     return logits
 
 
 @pytest.mark.fp8_paged_mqa_logits
-@pytest.mark.skipif(_SKIP_VLLM, reason="vllm is not installed")
-@pytest.mark.skipif(_SKIP_CUDA, reason="CUDA only")
-@pytest.mark.skipif(_SKIP_DEEPGEMM, reason="DeepGEMM not available")
-@pytest.mark.skipif(_SKIP_SM90, reason="SM90 and SM100 only")
 @pytest.mark.parametrize("clean_logits", [True, False])
 def test_accuracy_fp8_paged_mqa_logits(clean_logits: bool):
     torch.manual_seed(0)
@@ -216,11 +205,10 @@ def test_accuracy_fp8_paged_mqa_logits(clean_logits: bool):
             counter += 1
 
     q_fp8 = q.to(torch.float8_e4m3fn)
-
-    kv_cache_fp8_triton = kv_cache_cast_to_fp8_triton(kv_cache)
-
-    if USE_DEEPGEMM_REFERENCE:
+    if DEEPGEMM_AVAILABLE:
         kv_cache_fp8_deepgemm = kv_cache_cast_to_fp8(kv_cache)
+        kv_cache_fp8_triton = kv_cache_cast_to_fp8_triton(kv_cache)
+
         schedule_metadata = get_paged_mqa_logits_metadata(
             context_lens, blocksize, get_num_sms()
         )
@@ -235,48 +223,58 @@ def test_accuracy_fp8_paged_mqa_logits(clean_logits: bool):
             clean_logits=clean_logits,
         )
         ref_out = to_reference(ref_out)
-    else:
-        ref_out = torch_reference_fp8_paged_mqa_logits(
-            q_fp8.cpu(),
-            kv_cache_fp8_triton.cpu(),
-            weights.cpu(),
-            context_lens.cpu(),
-            block_tables.cpu(),
-            max_model_len,
+
+        with flag_gems.use_gems():
+            res_out = flag_gems.fp8_paged_mqa_logits(
+                q_fp8,
+                kv_cache_fp8_triton,
+                weights,
+                context_lens,
+                block_tables,
+                max_model_len,
+            )
+
+        mask = _build_mask(
+            context_lens, batch_size, next_n, max_model_len, flag_gems.device
         )
+        res_out_masked = torch.nan_to_num(res_out.masked_fill(~mask, 0), 0.0)
+        ref_out_masked = torch.nan_to_num(ref_out.masked_fill(~mask, 0), 0.0)
 
-    res_out = flag_gems.fp8_paged_mqa_logits(
-        q_fp8,
-        kv_cache_fp8_triton,
-        weights,
-        context_lens,
-        block_tables,
-        max_model_len,
-    )
+        gems_assert_close(
+            res_out_masked,
+            ref_out_masked,
+            res_out_masked.dtype,
+            equal_nan=True,
+            atol=5e-2,
+            rtol=1e-3,
+            reduce_dim=1,
+        )
+    else:
+        kv_cache_fp8 = kv_cache_cast_to_fp8_triton(kv_cache)
 
-    mask = _build_mask(
-        context_lens, batch_size, next_n, max_model_len, flag_gems.device
-    )
-    res_out_masked = torch.nan_to_num(res_out.masked_fill(~mask, 0), 0.0)
-    ref_out_masked = torch.nan_to_num(
-        ref_out.masked_fill(~mask.to(ref_out.device), 0), 0.0
-    )
+        ref_out = _native_fp8_paged_mqa_logits_ref(
+            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len,
+            clean_logits=clean_logits,
+        )
+        ref_out = to_reference(ref_out)
 
-    gems_assert_close(
-        res_out_masked,
-        ref_out_masked,
-        res_out_masked.dtype,
-        equal_nan=True,
-        atol=5e-2,
-        reduce_dim=1,
-    )
+        with flag_gems.use_gems():
+            res_out = fp8_paged_mqa_logits(
+                q_fp8,
+                kv_cache_fp8,
+                weights,
+                context_lens,
+                block_tables,
+                max_model_len,
+            )
+
+        res_out = to_reference(res_out)
+        gems_assert_close(
+            res_out, ref_out, torch.float32, equal_nan=True, atol=5e-2, reduce_dim=1,
+        )
 
 
 @pytest.mark.fp8_paged_mqa_logits
-@pytest.mark.skipif(_SKIP_VLLM, reason="vllm is not installed")
-@pytest.mark.skipif(_SKIP_CUDA, reason="CUDA only")
-@pytest.mark.skipif(_SKIP_DEEPGEMM, reason="DeepGEMM not available")
-@pytest.mark.skipif(_SKIP_SM90, reason="SM90 and SM100 only")
 @pytest.mark.parametrize("batch_size, next_n", BATCH_NEXTN_SHAPES)
 @pytest.mark.parametrize("heads, index_dim", HEADS_INDEXDIM_SHAPES)
 def test_accuracy_fp8_paged_mqa_logits_param(batch_size, next_n, heads, index_dim):
@@ -319,11 +317,10 @@ def test_accuracy_fp8_paged_mqa_logits_param(batch_size, next_n, heads, index_di
             counter += 1
 
     q_fp8 = q.to(torch.float8_e4m3fn)
-
-    kv_cache_fp8_triton = kv_cache_cast_to_fp8_triton(kv_cache)
-
-    if USE_DEEPGEMM_REFERENCE:
+    if DEEPGEMM_AVAILABLE:
         kv_cache_fp8_deepgemm = kv_cache_cast_to_fp8(kv_cache)
+        kv_cache_fp8_triton = kv_cache_cast_to_fp8_triton(kv_cache)
+
         schedule_metadata = get_paged_mqa_logits_metadata(
             context_lens, blocksize, get_num_sms()
         )
@@ -338,38 +335,52 @@ def test_accuracy_fp8_paged_mqa_logits_param(batch_size, next_n, heads, index_di
             clean_logits=True,
         )
         ref_out = to_reference(ref_out)
-    else:
-        ref_out = torch_reference_fp8_paged_mqa_logits(
-            q_fp8.cpu(),
-            kv_cache_fp8_triton.cpu(),
-            weights.cpu(),
-            context_lens.cpu(),
-            block_tables.cpu(),
-            max_model_len,
+
+        with flag_gems.use_gems():
+            res_out = flag_gems.fp8_paged_mqa_logits(
+                q_fp8,
+                kv_cache_fp8_triton,
+                weights,
+                context_lens,
+                block_tables,
+                max_model_len,
+            )
+
+        mask = _build_mask(
+            context_lens, batch_size, next_n, max_model_len, flag_gems.device
         )
+        res_out_masked = torch.nan_to_num(res_out.masked_fill(~mask, 0), 0.0)
+        ref_out_masked = torch.nan_to_num(ref_out.masked_fill(~mask, 0), 0.0)
 
-    res_out = flag_gems.fp8_paged_mqa_logits(
-        q_fp8,
-        kv_cache_fp8_triton,
-        weights,
-        context_lens,
-        block_tables,
-        max_model_len,
-    )
+        gems_assert_close(
+            res_out_masked,
+            ref_out_masked,
+            res_out_masked.dtype,
+            equal_nan=True,
+            atol=5e-2,
+            rtol=1e-3,
+            reduce_dim=1,
+        )
+    else:
+        kv_cache_fp8 = kv_cache_cast_to_fp8_triton(kv_cache)
 
-    mask = _build_mask(
-        context_lens, batch_size, next_n, max_model_len, flag_gems.device
-    )
-    res_out_masked = torch.nan_to_num(res_out.masked_fill(~mask, 0), 0.0)
-    ref_out_masked = torch.nan_to_num(
-        ref_out.masked_fill(~mask.to(ref_out.device), 0), 0.0
-    )
+        ref_out = _native_fp8_paged_mqa_logits_ref(
+            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len,
+            clean_logits=True,
+        )
+        ref_out = to_reference(ref_out)
 
-    gems_assert_close(
-        res_out_masked,
-        ref_out_masked,
-        res_out_masked.dtype,
-        equal_nan=True,
-        atol=5e-2,
-        reduce_dim=1,
-    )
+        with flag_gems.use_gems():
+            res_out = fp8_paged_mqa_logits(
+                q_fp8,
+                kv_cache_fp8,
+                weights,
+                context_lens,
+                block_tables,
+                max_model_len,
+            )
+
+        res_out = to_reference(res_out)
+        gems_assert_close(
+            res_out, ref_out, torch.float32, equal_nan=True, atol=5e-2, reduce_dim=1,
+        )

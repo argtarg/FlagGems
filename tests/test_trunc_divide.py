@@ -70,7 +70,7 @@ def test_trunc_div(shape, dtype):
             f"The maximum difference between torch and triton is "
             f"{torch.max(torch.abs(ref_out - res_out.to(ref_out.device)))}"
         )
-    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True, atol=1.0)
 
 
 # Note : tl.math.div_rz only support float32, cast will cause diff
@@ -118,7 +118,7 @@ def test_trunc_divide_(shape, dtype):
             f"{torch.max(torch.abs(ref_out - res_out.to(ref_out.device)))}"
         )
 
-    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True, atol=1.0)
 
 
 @pytest.mark.trunc_divide

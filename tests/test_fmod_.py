@@ -50,9 +50,9 @@ def test_fmod_(shape, dtype):
 
     for d in inp2.flatten()[:2]:
         ref_d = utils.to_reference(d, False)
-        ref_inp1 = utils.to_reference(inp.clone(), False)
-        ref_out = ref_inp1.fmod_(ref_d)
-        res_out = flag_gems.fmod_tensor_(inp.clone(), d)
+        ref_out = utils.to_reference(inp.clone(), False).fmod_(ref_d)
+        with flag_gems.use_gems():
+            res_out = inp.clone().fmod_(d)
         utils.gems_assert_close(res_out, ref_out, dtype, atol=2.0)
 
 

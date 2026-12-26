@@ -261,19 +261,12 @@ def test_copy_inplace_float8_e8m0fnu(shape):
     src = src_uint8.view(torch.float8_e8m0fnu)
     ref_src = utils.to_reference(src)
 
-    if flag_gems.vendor_name == "cambricon":
-        # Cambricon torch.randint currently does not support float8_e8m0fnu generation.
-        ref_dst = utils.to_reference(
-            torch.zeros(shape, dtype=torch.float8_e8m0fnu, device="cpu").to(device)
-        )
-        res_dst = torch.zeros(shape, dtype=torch.float8_e8m0fnu, device="cpu").to(
-            device
-        )
-    else:
-        ref_dst = utils.to_reference(
-            torch.zeros(shape, dtype=torch.float8_e8m0fnu, device=device)
-        )
-        res_dst = torch.zeros(shape, dtype=torch.float8_e8m0fnu, device=device)
+    ref_uint8 = torch.zeros(shape, dtype=torch.uint8, device=device)
+    ref_fp8 = ref_uint8.view(torch.float8_e8m0fnu)
+    ref_dst = utils.to_reference(ref_fp8)
+
+    res_uint8 = torch.zeros(shape, dtype=torch.uint8, device=device)
+    res_dst = res_uint8.view(torch.float8_e8m0fnu)
     ref_dst.copy_(ref_src)
 
     flag_gems.copy_(res_dst, src)
@@ -290,27 +283,7 @@ def test_copy_inplace_float8_e8m0fnu(shape):
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "mthreads",
-    reason="mthreads does not support float8_e8m0fnu dtype",
-)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "metax",
-    reason="MetaX does not support float8_e8m0fnu dtype",
-)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin",
-    reason="KUNLUNXIN does not support float8_e8m0fnu dtype",
-)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend NPU does not support float8_e8m0fnu dtype for copy_d2d",
-)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason=(
-        "enflame GCU (torch_gcu) has no float8_e8m0fnu support: "
-        "cannot convert ScalarType Float8_e8m0fnu to topsatenDataType_t"
-    ),
+    flag_gems.vendor_name == "ascend", reason="Ascend does not support float8_e8m0fnu to float32"
 )
 def test_copy_inplace_float8_e8m0fnu_to_float32():
     """Test copy_ from float8_e8m0fnu to float32."""
@@ -369,7 +342,7 @@ def test_copy_inplace_mixed_dtype_triton(src_dtype, dst_dtype):
         base = torch.tensor([True, False, True, True, False, True, False, True])
         src = base.to(device=device)
     else:
-        if flag_gems.vendor_name == "mthreads":
+        if flag_gems.vendor_name in ("mthreads", "ascend"):
             src = torch.arange(numel, device="cpu", dtype=src_dtype).to(device)
         else:
             src = torch.arange(numel, device=device, dtype=src_dtype)

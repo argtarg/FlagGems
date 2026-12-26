@@ -42,7 +42,8 @@ def argmin_kernel_1(
     mask = offset < M
 
     max_value = get_dtype_max(inp.type.element_ty)
-    inp_val = tl.load(inp_ptrs, mask=mask, other=max_value)
+    inp_val = tl.load(inp_ptrs, mask=mask, other=0.0)
+    inp_val = tl.where(mask, inp_val, max_value)
     min_val, min_index = tl.min(inp_val, axis=0, return_indices=True)
     min_index = min_index + pid * BLOCK_SIZE
     mid_value_ptr = mid_value + pid
@@ -64,7 +65,8 @@ def argmin_kernel_2(
     mid_ptrs = mid_value + offset
     mask = offset < mid_size
     max_value = get_dtype_max(mid_value.type.element_ty)
-    mid_val = tl.load(mid_ptrs, mask=mask, other=max_value)
+    mid_val = tl.load(mid_ptrs, mask=mask, other=0.0)
+    mid_val = tl.where(mask, mid_val, max_value)
     index_val = tl.argmin(mid_val, axis=0)
     mid_index_ptrs = mid_index + index_val
     out_val = tl.load(mid_index_ptrs)
@@ -103,9 +105,10 @@ def argmin_kernel(
     for start_n in range(0, N, BLOCK_N):
         n_offset = start_n + tl.arange(0, BLOCK_N)
         offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
+        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
         inp_ptrs = inp + offset
-        inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value)
+        inp_vals = tl.load(inp_ptrs, mask=mask, other=0.0)
+        inp_vals = tl.where(mask, inp_vals, max_value).to(acc_type)
         local_min, local_argmin = tl.min(
             inp_vals, 1, return_indices=True, return_indices_tie_break_left=True
         )

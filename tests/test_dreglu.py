@@ -61,6 +61,26 @@ def _reference_dreglu(
     grad_b = g * torch.clamp(a, min=0.0)
     return torch.cat([grad_a, grad_b], dim=-1)
 
+def _torch_dreglu(grad_output, input_tensor, quantizer=None):
+    """Pure-PyTorch reference for the backward of ReGLU.
+
+    ReGLU forward:  output = relu(a) * b   (input split along last dim)
+    Backward:
+        grad_a = grad_output * d_relu(a) * b
+        grad_b = grad_output * relu(a)
+    """
+    N = input_tensor.shape[-1] // 2
+    a = input_tensor[..., :N]
+    b = input_tensor[..., N:]
+    relu_a = torch.relu(a)
+    d_relu_a = (a > 0).to(input_tensor.dtype)
+    grad_a = grad_output * d_relu_a * b
+    grad_b = grad_output * relu_a
+    return torch.cat([grad_a, grad_b], dim=-1)
+
+
+REF_OP = TE_OP if TE_OP is not None else _torch_dreglu
+
 
 @pytest.mark.dreglu
 @pytest.mark.parametrize("shape", utils.GLU_SHAPES)
@@ -74,13 +94,8 @@ def test_dreglu(shape, dtype):
         tuple(grad_output_shape), dtype=dtype, device=flag_gems.device
     )
 
-    if TE_OP is None:
-        # TransformerEngine is unavailable; use the fp64 torch reference.
-        ref_out = _reference_dreglu(
-            utils.to_reference(grad_output, True),
-            utils.to_reference(input_tensor, True),
-        )
-    else:
-        ref_out = utils.to_reference(TE_OP(grad_output, input_tensor, None))
-    res_out = flag_gems.dreglu(grad_output, input_tensor, None)
+    ref_out = REF_OP(grad_output, input_tensor, None)
+    ref_out = utils.to_reference(ref_out)
+    with flag_gems.use_gems():
+        res_out = flag_gems.dreglu(grad_output, input_tensor, None)
     utils.gems_assert_close(res_out, ref_out, dtype)

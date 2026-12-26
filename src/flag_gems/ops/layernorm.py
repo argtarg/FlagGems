@@ -671,6 +671,106 @@ def layer_norm_loop_kernel(
         tl.store(out_ptr + pid * N + n_offsets, out)
 
 
+@libentry()
+@triton.autotune(
+    configs=runtime.get_tuned_config("layer_norm_backward"),
+    key=["M", "N"],
+)
+@triton.jit
+def layer_norm_backward_kernel(
+    dY,
+    X,
+    W,
+    Mean,
+    Rstd,
+    dX,
+    M,
+    N,
+    BLOCK_ROW_SIZE: tl.constexpr,
+    BLOCK_COL_SIZE: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    row = pid
+    if row >= M:
+        return
+
+    mean = tl.load(Mean + row).to(tl.float32)
+    rstd = tl.load(Rstd + row).to(tl.float32)
+
+    dx_2 = 0.0
+    dx_3 = 0.0
+
+    for off in range(0, N, BLOCK_COL_SIZE):
+        cols = off + tl.arange(0, BLOCK_COL_SIZE)
+        col_mask = cols < N
+        dy = tl.load(dY + row * N + cols, mask=col_mask, other=0.0).to(tl.float32)
+        x = tl.load(X + row * N + cols, mask=col_mask, other=0.0).to(tl.float32)
+        x = tl.where(col_mask, x - mean, 0.0)
+        x_hat = x * rstd
+        if W is None:
+            w = 1
+        else:
+            w = tl.load(W + cols, mask=col_mask, other=0.0).to(tl.float32)
+        dx_hat = dy * w
+        dx_2 += tl.sum(dx_hat)
+        dx_3 += tl.sum(dx_hat * x_hat)
+
+    for off in range(0, N, BLOCK_COL_SIZE):
+        cols = off + tl.arange(0, BLOCK_COL_SIZE)
+        col_mask = cols < N
+        dy = tl.load(dY + row * N + cols, mask=col_mask, other=0.0).to(tl.float32)
+        x = tl.load(X + row * N + cols, mask=col_mask, other=0.0).to(tl.float32)
+        if W is None:
+            w = 1
+        else:
+            w = tl.load(W + cols, mask=col_mask, other=0.0).to(tl.float32)
+        x = tl.where(col_mask, x - mean, 0.0)
+        x_hat = x * rstd
+        dx_hat = dy * w
+        dx = rstd * (dx_hat - (dx_2 + x_hat * dx_3) / N)
+        tl.store(dX + row * N + cols, dx, mask=col_mask)
+
+
+@libentry()
+@triton.autotune(
+    configs=runtime.get_tuned_config("weight_bias_backward"),
+    key=["N"],
+)
+@triton.jit
+def weight_bias_backward_kernel(
+    dY,
+    X,
+    Mean,
+    Rstd,
+    dW,
+    dB,
+    M,
+    N,
+    BLOCK_ROW_SIZE: tl.constexpr,
+    BLOCK_COL_SIZE: tl.constexpr,
+):
+    pid = ext.program_id(0) * BLOCK_COL_SIZE + tl.arange(0, BLOCK_COL_SIZE)
+    col_mask = pid < N
+    accW = tl.zeros([BLOCK_COL_SIZE], dtype=tl.float32)
+    accB = tl.zeros([BLOCK_COL_SIZE], dtype=tl.float32)
+    for off in range(0, M, BLOCK_ROW_SIZE):
+        rows = off + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
+        row_mask = rows < M
+        mask = row_mask & col_mask[None, :]
+        dy = tl.load(dY + rows * N + pid[None, :], mask, other=0.0).to(tl.float32)
+        x = tl.load(X + rows * N + pid[None, :], mask, other=0.0).to(tl.float32)
+        mean = tl.load(Mean + rows, mask=rows < M, other=0.0).to(tl.float32)
+        rstd = tl.load(Rstd + rows, mask=rows < M, other=0.0).to(tl.float32)
+        x = tl.where(mask, x - mean, 0.0)
+        x_hat = x * rstd
+        accW += tl.sum(dy * x_hat, axis=0)
+        accB += tl.sum(dy, axis=0)
+    if dW:
+        tl.store(dW + pid, accW, mask=col_mask)
+    if dB:
+        tl.store(dB + pid, accB, mask=col_mask)
+
+
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS LAYERNORM_FORWARD")
 
@@ -749,6 +849,34 @@ def layer_norm_backward(
     bias=None,
     output_mask=None,
 ):
+    logger.debug("GEMS LAYERNORM BACKWARD")
+
+    grad_out = grad_out.contiguous()
+    input = input.contiguous()
+    mean = mean.contiguous()
+    rstd = rstd.contiguous()
+    weight = None if weight is None else weight.contiguous()
+    bias = None if bias is None else bias.contiguous()
+
+    M = input.shape[0]
+    N = input.numel() // M
+
+    if output_mask[0]:
+        in_grad = torch.empty_like(input)
+        grid = (M, 1, 1)
+        with torch_device_fn.device(input.device):
+            layer_norm_backward_kernel[grid](
+                grad_out, input, weight, mean, rstd, in_grad, M, N
+            )
+    else:
+        in_grad = None
+
+    if output_mask[1] is False and output_mask[2] is False:
+        return in_grad, None, None
+
+    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_COL_SIZE"]), 1, 1)
+    weight_grad = torch.empty_like(weight) if output_mask[1] else None
+    bias_grad = torch.empty_like(bias) if output_mask[2] else None
     with torch_device_fn.device(input.device):
         input = input.resolve_neg()
         grad_out = grad_out.resolve_neg()
