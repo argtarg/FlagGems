@@ -444,8 +444,14 @@ def test_combined_q_and_kv(num_tokens: int, n_heads: int, block_size: int):
     # Peak memory is ~6x the bf16 q bytes, mostly the PyTorch reference holding q
     # in fp32 for rmsnorm; skip shapes that cannot fit on this device.
     q_bytes = num_tokens * n_heads * HEAD_DIM * 2
-    if 6.1 * q_bytes > torch.cuda.mem_get_info()[0]:
-        pytest.skip("not enough free device memory for this shape")
+    device_api = flag_gems.runtime.torch_device_fn
+    if hasattr(device_api, "mem_get_info"):
+        try:
+            free_mem, _ = device_api.mem_get_info()
+        except Exception:
+            free_mem = None
+        if free_mem is not None and 6.1 * q_bytes > free_mem:
+            pytest.skip("not enough free device memory for this shape")
 
     torch.manual_seed(2)
     device = flag_gems.device
