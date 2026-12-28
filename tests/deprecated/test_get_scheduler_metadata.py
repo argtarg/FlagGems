@@ -304,7 +304,6 @@ def _get_scheduler_metadata_ref(
 
 
 @pytest.mark.get_scheduler_metadata
-@pytest.mark.skipif(cfg.TO_CPU, reason="Skipping correctness test in CPU mode.")
 @pytest.mark.parametrize("batch_size", BATCH_SIZE_LIST)
 @pytest.mark.parametrize("max_seqlen_k", MAX_SEQLEN_K_LIST)
 @pytest.mark.parametrize("headdim", [64, 128])
