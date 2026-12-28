@@ -35,6 +35,10 @@ if torch_device_fn.is_available() and (
 else:
     SUPPORTED_FP8_DTYPE = torch.float32
 
+# Ascend's Triton division is more accurate than multiplying by the rounded
+# reciprocal of fp8_max; keep exact division to avoid FP8 rounding flips.
+_USE_RECIPROCAL_FP8_SCALE = runtime.device.vendor_name != "ascend"
+
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +56,7 @@ def _per_token_group_quant_fp8(
     fp8_max,
     scale_ue8m0,
     BLOCK: tl.constexpr,
+    USE_RECIPROCAL: tl.constexpr,
 ):
     groups_per_row = y_num_columns // group_size
 
@@ -68,7 +73,10 @@ def _per_token_group_quant_fp8(
 
     y = tl.load(y_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
-    y_s = _absmax * (1.0 / fp8_max)
+    if USE_RECIPROCAL:
+        y_s = _absmax * (1.0 / fp8_max)
+    else:
+        y_s = _absmax / fp8_max
 
     if scale_ue8m0:
         # Exact power of two: the device's log2/exp2 pair is approximate and
@@ -97,6 +105,7 @@ def _per_token_group_quant_fp8_colmajor(
     fp8_max,
     scale_ue8m0,
     BLOCK: tl.constexpr,
+    USE_RECIPROCAL: tl.constexpr,
 ):
     groups_per_row = y_num_columns // group_size
 
@@ -113,7 +122,10 @@ def _per_token_group_quant_fp8_colmajor(
 
     y = tl.load(y_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
-    y_s = _absmax * (1.0 / fp8_max)
+    if USE_RECIPROCAL:
+        y_s = _absmax * (1.0 / fp8_max)
+    else:
+        y_s = _absmax / fp8_max
 
     if scale_ue8m0:
         # Exact power of two: the device's log2/exp2 pair is approximate and
@@ -142,6 +154,7 @@ def _per_token_group_quant_fp8_vec(
     scale_ue8m0,
     BLOCK: tl.constexpr,
     NGROUPS: tl.constexpr,
+    USE_RECIPROCAL: tl.constexpr,
 ):
     groups_per_row = y_num_columns // group_size
     programs_per_row = groups_per_row // NGROUPS
@@ -165,7 +178,10 @@ def _per_token_group_quant_fp8_vec(
 
     y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
-    y_s = _absmax * (1.0 / fp8_max)
+    if USE_RECIPROCAL:
+        y_s = _absmax * (1.0 / fp8_max)
+    else:
+        y_s = _absmax / fp8_max
 
     if scale_ue8m0:
         # Exact power of two: the device's log2/exp2 pair is approximate and
@@ -198,6 +214,7 @@ def _per_token_group_quant_fp8_colmajor_vec(
     scale_ue8m0,
     BLOCK: tl.constexpr,
     NGROUPS: tl.constexpr,
+    USE_RECIPROCAL: tl.constexpr,
 ):
     groups_per_row = y_num_columns // group_size
     programs_per_row = groups_per_row // NGROUPS
@@ -221,7 +238,10 @@ def _per_token_group_quant_fp8_colmajor_vec(
 
     y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
-    y_s = _absmax * (1.0 / fp8_max)
+    if USE_RECIPROCAL:
+        y_s = _absmax * (1.0 / fp8_max)
+    else:
+        y_s = _absmax / fp8_max
 
     if scale_ue8m0:
         # Exact power of two: the device's log2/exp2 pair is approximate and
@@ -298,6 +318,7 @@ def per_token_group_quant_fp8(
                 fp8_min=fp8_min,
                 fp8_max=fp8_max,
                 scale_ue8m0=scale_ue8m0,
+                USE_RECIPROCAL=_USE_RECIPROCAL_FP8_SCALE,
                 BLOCK=block,
                 NGROUPS=groups_per_program,
                 num_warps=num_warps,
@@ -317,6 +338,7 @@ def per_token_group_quant_fp8(
                 fp8_min=fp8_min,
                 fp8_max=fp8_max,
                 scale_ue8m0=scale_ue8m0,
+                USE_RECIPROCAL=_USE_RECIPROCAL_FP8_SCALE,
                 BLOCK=block,
                 num_warps=num_warps,
                 num_stages=1,
