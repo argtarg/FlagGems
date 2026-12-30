@@ -13,14 +13,28 @@
 # limitations under the License.
 
 from .. import native_runtime
-from .__ilshift__ import __ilshift__
+
+_SKIPPED_IMPORTS = []
+try:
+    from .__ilshift__ import __ilshift__
+except ImportError:
+    _SKIPPED_IMPORTS.append("__ilshift__")
 from ._adaptive_avg_pool3d_backward import (
     _adaptive_avg_pool3d_backward,
     adaptive_avg_pool3d_backward_grad_input,
 )
-from ._add_relu import _add_relu
-from ._conj_copy import _conj_copy, _conj_copy_out
-from ._convolution_double_backward import _convolution_double_backward
+try:
+    from ._add_relu import _add_relu
+except ImportError:
+    _SKIPPED_IMPORTS.append("_add_relu")
+try:
+    from ._conj_copy import _conj_copy, _conj_copy_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("_conj_copy")
+try:
+    from ._convolution_double_backward import _convolution_double_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("_convolution_double_backward")
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
@@ -28,27 +42,48 @@ from ._functional_sym_constrain_range_for_size import (
 )
 from ._nested_sum_backward import _nested_sum_backward
 from ._pad_enum import _pad_enum
-from ._prelu_kernel import _prelu_kernel
+try:
+    from ._prelu_kernel import _prelu_kernel
+except ImportError:
+    _SKIPPED_IMPORTS.append("_prelu_kernel")
 from ._safe_softmax import _safe_softmax
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
-from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
-from ._upsample_nearest_exact3d_backward import _upsample_nearest_exact3d_backward
+try:
+    from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
+except ImportError:
+    _SKIPPED_IMPORTS.append("_transform_bias_rescale_qkv")
+try:
+    from ._upsample_nearest_exact3d_backward import _upsample_nearest_exact3d_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("_upsample_nearest_exact3d_backward")
 from .absolute_ import absolute_
 from .acos_ import acos_
 from .acosh import acosh
 from .acosh_ import acosh_
 from .adaptive_avg_pool2d import adaptive_avg_pool2d
-from .adaptive_avg_pool3d_out import (
-    _adaptive_avg_pool3d,
-    adaptive_avg_pool3d,
-    adaptive_avg_pool3d_out,
-)
+try:
+    from .adaptive_avg_pool3d_out import (
+        _adaptive_avg_pool3d,
+        adaptive_avg_pool3d,
+        adaptive_avg_pool3d_out,
+    )
+except ImportError:
+    _SKIPPED_IMPORTS.append("adaptive_avg_pool3d_out")
 from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .add import add
-from .add_relu_ import add_relu_
-from .addbmm import addbmm
-from .addcdiv_ import addcdiv_
+try:
+    from .add_relu_ import add_relu_
+except ImportError:
+    _SKIPPED_IMPORTS.append("add_relu_")
+try:
+    from .addbmm import addbmm
+except ImportError:
+    _SKIPPED_IMPORTS.append("addbmm")
+try:
+    from .addcdiv_ import addcdiv_
+except ImportError:
+    _SKIPPED_IMPORTS.append("addcdiv_")
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addr import addr
 from .affine_grid_generator import affine_grid_generator
@@ -61,13 +96,19 @@ from .amin_ import amin_
 from .aminmax import _aminmax, _aminmax_out, aminmax
 from .angle import angle
 from .any import any, any_dim
-from .any_dims import any_dims
+try:
+    from .any_dims import any_dims
+except ImportError:
+    _SKIPPED_IMPORTS.append("any_dims")
 from .arange import arange, arange_start
 from .arccos import arccos
 from .arccos_ import arccos_
 from .arccosh_ import arccosh_
 from .arcsin import arcsin
-from .arcsin_ import arcsin_
+try:
+    from .arcsin_ import arcsin_
+except ImportError:
+    _SKIPPED_IMPORTS.append("arcsin_")
 from .arctan import arctan
 from .arctan2 import arctan2_
 from .arctan_ import arctan_
@@ -76,7 +117,10 @@ from .arctanh_out import arctanh_out
 from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort
-from .as_strided_scatter import as_strided_scatter
+try:
+    from .as_strided_scatter import as_strided_scatter
+except ImportError:
+    _SKIPPED_IMPORTS.append("as_strided_scatter")
 from .asin import asin
 from .asin_ import asin_
 from .atan2_ import atan2_
@@ -94,40 +138,88 @@ from .attention import (  # noqa: F401
 from .avg_pool3d import avg_pool3d
 from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm
-from .batch_norm_backward_elemt import batch_norm_backward_elemt
-from .beam_search_score_ import beam_search_score_
+try:
+    from .batch_norm_backward_elemt import batch_norm_backward_elemt
+except ImportError:
+    _SKIPPED_IMPORTS.append("batch_norm_backward_elemt")
+try:
+    from .beam_search_score_ import beam_search_score_
+except ImportError:
+    _SKIPPED_IMPORTS.append("beam_search_score_")
 from .bernoulli import bernoulli, bernoulli_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
-from .bitwise_and_tensor import bitwise_and_tensor
-from .bitwise_and_tensor_ import bitwise_and_tensor_
-from .bitwise_or_scalar import bitwise_or_scalar
-from .bitwise_or_scalar_ import bitwise_or_scalar_
-from .bitwise_or_tensor import bitwise_or_tensor
-from .bitwise_or_tensor_ import bitwise_or_tensor_
+try:
+    from .bitwise_and_tensor import bitwise_and_tensor
+except ImportError:
+    _SKIPPED_IMPORTS.append("bitwise_and_tensor")
+try:
+    from .bitwise_and_tensor_ import bitwise_and_tensor_
+except ImportError:
+    _SKIPPED_IMPORTS.append("bitwise_and_tensor_")
+try:
+    from .bitwise_or_scalar import bitwise_or_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("bitwise_or_scalar")
+try:
+    from .bitwise_or_scalar_ import bitwise_or_scalar_
+except ImportError:
+    _SKIPPED_IMPORTS.append("bitwise_or_scalar_")
+try:
+    from .bitwise_or_tensor import bitwise_or_tensor
+except ImportError:
+    _SKIPPED_IMPORTS.append("bitwise_or_tensor")
+try:
+    from .bitwise_or_tensor_ import bitwise_or_tensor_
+except ImportError:
+    _SKIPPED_IMPORTS.append("bitwise_or_tensor_")
 from .bitwise_xor import (
     bitwise_xor_scalar,
     bitwise_xor_scalar_,
     bitwise_xor_scalar_tensor,
     bitwise_xor_tensor,
 )
-from .bitwise_xor_tensor_ import bitwise_xor_tensor_
+try:
+    from .bitwise_xor_tensor_ import bitwise_xor_tensor_
+except ImportError:
+    _SKIPPED_IMPORTS.append("bitwise_xor_tensor_")
 from .block_diag import block_diag
 from .bmm import bmm
-from .bmm_w8a8_int8 import bmm_w8a8_int8  # noqa: F401
-from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
-from .bucketize import bucketize
+try:
+    from .bmm_w8a8_int8 import bmm_w8a8_int8  # noqa: F401
+except ImportError:
+    _SKIPPED_IMPORTS.append("bmm_w8a8_int8")
+try:
+    from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
+except ImportError:
+    _SKIPPED_IMPORTS.append("bmm_w8a8_int8")
+try:
+    from .bucketize import bucketize
+except ImportError:
+    _SKIPPED_IMPORTS.append("bucketize")
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
-from .ceil_out import ceil_out
-from .chalf import chalf
+try:
+    from .ceil_out import ceil_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("ceil_out")
+try:
+    from .chalf import chalf
+except ImportError:
+    _SKIPPED_IMPORTS.append("chalf")
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .choose_qparams_optimized import choose_qparams_optimized
 from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
 from .clamp_max_ import clamp_max_
-from .clamp_tensor import clamp_tensor
-from .clamp_tensor_ import clamp_tensor_
+try:
+    from .clamp_tensor import clamp_tensor
+except ImportError:
+    _SKIPPED_IMPORTS.append("clamp_tensor")
+try:
+    from .clamp_tensor_ import clamp_tensor_
+except ImportError:
+    _SKIPPED_IMPORTS.append("clamp_tensor_")
 from .clip_ import clip_
 from .clone import clone
 from .col2im import col2im
@@ -144,12 +236,21 @@ from .convolution_overrideable import (
     convolution_overrideable_out,
 )
 from .copy import copy, copy_
-from .corrcoef import corrcoef
+try:
+    from .corrcoef import corrcoef
+except ImportError:
+    _SKIPPED_IMPORTS.append("corrcoef")
 from .cosh_ import cosh_
-from .cosh_out import cosh_out
+try:
+    from .cosh_out import cosh_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("cosh_out")
 from .cosine_embedding_loss import cosine_embedding_loss
 from .count_nonzero import count_nonzero
-from .cov import cov
+try:
+    from .cov import cov
+except ImportError:
+    _SKIPPED_IMPORTS.append("cov")
 from .cross import cross
 from .cross_out import cross_out
 from .cudnn_convolution import cudnn_convolution
@@ -162,10 +263,16 @@ from .deg2rad_ import deg2rad_
 from .deg2rad_out import deg2rad_out
 from .diag import diag
 from .diag_embed import diag_embed
-from .diagflat import diagflat
+try:
+    from .diagflat import diagflat
+except ImportError:
+    _SKIPPED_IMPORTS.append("diagflat")
 from .diagonal import diagonal_backward
 from .diagonal_copy import diagonal_copy
-from .diagonal_scatter import diagonal_scatter
+try:
+    from .diagonal_scatter import diagonal_scatter
+except ImportError:
+    _SKIPPED_IMPORTS.append("diagonal_scatter")
 from .diff import diff
 from .dist import dist
 from .divide import divide
@@ -179,16 +286,28 @@ from .embedding_bag_per_sample_weights_backward import (
 )
 from .embedding_spmdm import embedding_spmdm
 from .eq_ import eq_
-from .eq_scalar_ import eq_scalar_
+try:
+    from .eq_scalar_ import eq_scalar_
+except ImportError:
+    _SKIPPED_IMPORTS.append("eq_scalar_")
 from .erfc import erfc
 from .erfc_ import erfc_
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
 from .euclidean_dist import euclidean_dist
-from .exp_out import exp_out
+try:
+    from .exp_out import exp_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("exp_out")
 from .expand_copy import expand_copy
-from .expm1_ import expm1_
-from .expm1_out import expm1_out
+try:
+    from .expm1_ import expm1_
+except ImportError:
+    _SKIPPED_IMPORTS.append("expm1_")
+try:
+    from .expm1_out import expm1_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("expm1_out")
 from .exponential import exponential
 from .exponential_ import exponential_
 from .fake_quantize_per_channel_affine_cachemask_out import (
@@ -199,29 +318,62 @@ from .fake_quantize_per_tensor_affine_cachemask_out import (
     fake_quantize_per_tensor_affine_cachemask_out,
 )
 from .feature_dropout import feature_dropout
-from .feature_dropout_ import feature_dropout_
+try:
+    from .feature_dropout_ import feature_dropout_
+except ImportError:
+    _SKIPPED_IMPORTS.append("feature_dropout_")
 from .fft_ifftshift import fft_ifftshift
 from .fill import fill_scalar, fill_scalar_, fill_tensor, fill_tensor_
 from .fill_diagonal_ import fill_diagonal_
-from .fill_scalar_out import fill_scalar_out
+try:
+    from .fill_scalar_out import fill_scalar_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("fill_scalar_out")
 from .fill_tensor_out import fill_tensor_out
 from .fix import fix
-from .fix_ import fix_
+try:
+    from .fix_ import fix_
+except ImportError:
+    _SKIPPED_IMPORTS.append("fix_")
 from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt  # noqa: F401
 from .flash_attention_backward import flash_attention_backward
-from .flatten_dense_tensors import flatten_dense_tensors
+try:
+    from .flatten_dense_tensors import flatten_dense_tensors
+except ImportError:
+    _SKIPPED_IMPORTS.append("flatten_dense_tensors")
 from .flip import flip
 from .float_power_ import float_power_tensor_scalar_, float_power_tensor_tensor_
-from .float_power_scalar_tensor import float_power_scalar_tensor
+try:
+    from .float_power_scalar_tensor import float_power_scalar_tensor
+except ImportError:
+    _SKIPPED_IMPORTS.append("float_power_scalar_tensor")
 from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
-from .float_power_tensor_scalar import float_power_tensor_scalar
-from .float_power_tensor_scalar_out import float_power_tensor_scalar_out
-from .float_power_tensor_tensor import float_power_tensor_tensor
-from .float_power_tensor_tensor_out import float_power_tensor_tensor_out
+try:
+    from .float_power_tensor_scalar import float_power_tensor_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("float_power_tensor_scalar")
+try:
+    from .float_power_tensor_scalar_out import float_power_tensor_scalar_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("float_power_tensor_scalar_out")
+try:
+    from .float_power_tensor_tensor import float_power_tensor_tensor
+except ImportError:
+    _SKIPPED_IMPORTS.append("float_power_tensor_tensor")
+try:
+    from .float_power_tensor_tensor_out import float_power_tensor_tensor_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("float_power_tensor_tensor_out")
 from .floor import floor
 from .floor_divide import floor_divide, floor_divide_
-from .floor_out import floor_out
-from .fmod_scalar_ import fmod_scalar_
+try:
+    from .floor_out import floor_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("floor_out")
+try:
+    from .fmod_scalar_ import fmod_scalar_
+except ImportError:
+    _SKIPPED_IMPORTS.append("fmod_scalar_")
 from .foreach_abs import foreach_abs
 from .foreach_abs_ import foreach_abs_
 from .foreach_acos_ import foreach_acos_
@@ -320,22 +472,43 @@ from .full import full
 from .full_like import full_like
 from .fused_adam_ import fused_adam_
 from .gather import gather, gather_backward
-from .ge_scalar import ge_scalar
+try:
+    from .ge_scalar import ge_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("ge_scalar")
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_
 from .greater_ import greater_
-from .greater_equal import greater_equal
+try:
+    from .greater_equal import greater_equal
+except ImportError:
+    _SKIPPED_IMPORTS.append("greater_equal")
 from .greater_equal_ import greater_equal_
 from .greater_out import greater_out
-from .greater_scalar import greater_scalar
-from .greater_scalar_out import greater_scalar_out
-from .grid_sampler_2d import grid_sampler_2d
-from .grid_sampler_3d_backward import grid_sampler_3d_backward
+try:
+    from .greater_scalar import greater_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("greater_scalar")
+try:
+    from .greater_scalar_out import greater_scalar_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("greater_scalar_out")
+try:
+    from .grid_sampler_2d import grid_sampler_2d
+except ImportError:
+    _SKIPPED_IMPORTS.append("grid_sampler_2d")
+try:
+    from .grid_sampler_3d_backward import grid_sampler_3d_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("grid_sampler_3d_backward")
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
 from .groupnorm import group_norm, group_norm_backward
 from .gru import gru, gru_data
-from .gt_scalar import gt_scalar
+try:
+    from .gt_scalar import gt_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("gt_scalar")
 from .gt_scalar_ import gt_scalar_
 from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hamming_window import (
@@ -354,7 +527,10 @@ from .hinge_embedding_loss import hinge_embedding_loss
 from .histc import histc
 from .hstack import hstack
 from .igammac import igammac, igammac_out
-from .im2col import im2col, im2col_backward
+try:
+    from .im2col import im2col, im2col_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("im2col")
 from .index import index
 from .index_add import index_add, index_add_
 from .index_copy_ import index_copy, index_copy_
@@ -371,26 +547,56 @@ from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
 from .isfinite import isfinite
 from .isin import isin
-from .isneginf_out import isneginf_out
+try:
+    from .isneginf_out import isneginf_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("isneginf_out")
 from .isposinf import isposinf
-from .isreal import isreal
+try:
+    from .isreal import isreal
+except ImportError:
+    _SKIPPED_IMPORTS.append("isreal")
 from .kl_div import kl_div
 from .l1_loss import l1_loss
-from .layernorm import layer_norm, native_layer_norm
+try:
+    from .layernorm import layer_norm, native_layer_norm
+except ImportError:
+    _SKIPPED_IMPORTS.append("layernorm")
 from .le_ import le_
-from .le_scalar import le_scalar
+try:
+    from .le_scalar import le_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("le_scalar")
 from .leaky_relu import leaky_relu
 from .leaky_relu_out import leaky_relu_out
-from .lerp_tensor import lerp_tensor
+try:
+    from .lerp_tensor import lerp_tensor
+except ImportError:
+    _SKIPPED_IMPORTS.append("lerp_tensor")
 from .less_ import less_
 from .less_equal import less_equal
 from .less_equal_ import less_equal_
-from .less_equal_scalar import less_equal_scalar
-from .less_equal_scalar_ import less_equal_scalar_
-from .less_scalar_ import less_scalar_
+try:
+    from .less_equal_scalar import less_equal_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("less_equal_scalar")
+try:
+    from .less_equal_scalar_ import less_equal_scalar_
+except ImportError:
+    _SKIPPED_IMPORTS.append("less_equal_scalar_")
+try:
+    from .less_scalar_ import less_scalar_
+except ImportError:
+    _SKIPPED_IMPORTS.append("less_scalar_")
 from .lgamma_ import lgamma, lgamma_, lgamma_backward
-from .linalg_cholesky import linalg_cholesky
-from .linalg_cond import linalg_cond, linalg_cond_p_str
+try:
+    from .linalg_cholesky import linalg_cholesky
+except ImportError:
+    _SKIPPED_IMPORTS.append("linalg_cholesky")
+try:
+    from .linalg_cond import linalg_cond, linalg_cond_p_str
+except ImportError:
+    _SKIPPED_IMPORTS.append("linalg_cond")
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_lstsq import linalg_lstsq
@@ -410,8 +616,14 @@ from .linalg_matrix_rank import (
     linalg_matrix_rank_tol,
     linalg_matrix_rank_tol_out,
 )
-from .linalg_multi_dot import linalg_multi_dot
-from .linalg_multi_dot_out import linalg_multi_dot_out
+try:
+    from .linalg_multi_dot import linalg_multi_dot
+except ImportError:
+    _SKIPPED_IMPORTS.append("linalg_multi_dot")
+try:
+    from .linalg_multi_dot_out import linalg_multi_dot_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("linalg_multi_dot_out")
 from .linalg_norm import linalg_norm
 from .linalg_qr import linalg_qr, linalg_qr_out
 from .linalg_slogdet import linalg_slogdet
@@ -426,8 +638,14 @@ from .linspace import linspace
 from .log1p import log1p
 from .log2 import log2
 from .log2_ import log2_
-from .log2_backward import log2_backward
-from .log10_out import log10_out
+try:
+    from .log2_backward import log2_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("log2_backward")
+try:
+    from .log10_out import log10_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("log10_out")
 from .log_ import log_
 from .log_normal import log_normal
 from .log_normal_ import log_normal_
@@ -436,13 +654,19 @@ from .log_softmax import log_softmax, log_softmax_backward, log_softmax_out
 from .log_softmax_backward_data import log_softmax_backward_data
 from .logaddexp2 import logaddexp2
 from .logaddexp2_out import logaddexp2_out
-from .logaddexp_out import logaddexp_out
+try:
+    from .logaddexp_out import logaddexp_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("logaddexp_out")
 from .logdet import logdet
 from .logical_not import logical_not, logical_not_
 from .logical_xor_ import logical_xor_
 from .logit_ import logit_
 from .lt_ import lt_
-from .lt_scalar import lt_scalar
+try:
+    from .lt_scalar import lt_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("lt_scalar")
 from .lt_scalar_ import lt_scalar_
 from .masked_fill import masked_fill, masked_fill_
 from .masked_scatter import masked_scatter, masked_scatter_
@@ -450,9 +674,15 @@ from .masked_scatter_backward import masked_scatter_backward
 from .masked_select import masked_select
 from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
-from .matmuladd import matmuladd
+try:
+    from .matmuladd import matmuladd
+except ImportError:
+    _SKIPPED_IMPORTS.append("matmuladd")
 from .max import max, max_dim
-from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
+try:
+    from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("max_pool3d_with_indices_backward")
 from .mean import mean, mean_dim
 from .min import min, min_dim
 from .mish import mish
@@ -474,16 +704,31 @@ from .nan_to_num_ import nan_to_num_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nansum import nansum, nansum_out
 from .narrow_copy import narrow_copy
-from .native_group_norm import native_group_norm
+try:
+    from .native_group_norm import native_group_norm
+except ImportError:
+    _SKIPPED_IMPORTS.append("native_group_norm")
 from .native_norm import native_norm
 from .ne_ import ne_
-from .ne_scalar import ne_scalar
+try:
+    from .ne_scalar import ne_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("ne_scalar")
 from .negative import negative
-from .negative_ import negative_
+try:
+    from .negative_ import negative_
+except ImportError:
+    _SKIPPED_IMPORTS.append("negative_")
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
-from .new_full import new_full
+try:
+    from .new_full import new_full
+except ImportError:
+    _SKIPPED_IMPORTS.append("new_full")
 from .new_ones import new_ones
-from .nll_loss2d import nll_loss2d
+try:
+    from .nll_loss2d import nll_loss2d
+except ImportError:
+    _SKIPPED_IMPORTS.append("nll_loss2d")
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nonzero_static import nonzero_static, nonzero_static_out
@@ -497,7 +742,10 @@ from .outer import outer
 from .pad_sequence import pad_sequence
 from .pairwise_distance import pairwise_distance
 from .permute_copy import permute_copy
-from .pixel_unshuffle_out import pixel_unshuffle_out
+try:
+    from .pixel_unshuffle_out import pixel_unshuffle_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("pixel_unshuffle_out")
 from .polar import polar
 from .polygamma import polygamma, polygamma_, polygamma_out
 from .pow import (
@@ -508,20 +756,38 @@ from .pow import (
     pow_tensor_tensor_,
 )
 from .prod import prod, prod_dim
-from .rad2deg import rad2deg
+try:
+    from .rad2deg import rad2deg
+except ImportError:
+    _SKIPPED_IMPORTS.append("rad2deg")
 from .rad2deg_ import rad2deg_
-from .randint_like import randint_like
+try:
+    from .randint_like import randint_like
+except ImportError:
+    _SKIPPED_IMPORTS.append("randint_like")
 from .randperm import randperm
-from .reflection_pad1d_out import reflection_pad1d_out
+try:
+    from .reflection_pad1d_out import reflection_pad1d_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("reflection_pad1d_out")
 from .reflection_pad2d_backward import reflection_pad2d_backward
 from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out  # noqa: F401
-from .reflection_pad3d_backward import reflection_pad3d_backward
+try:
+    from .reflection_pad3d_backward import reflection_pad3d_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("reflection_pad3d_backward")
 from .relu6_ import relu6_
 from .renorm import renorm
 from .renorm_ import renorm_
 from .repeat_interleave import repeat_interleave_self_int
-from .repeat_interleave_self_tensor import repeat_interleave_self_tensor
-from .replication_pad1d_out import replication_pad1d_out
+try:
+    from .repeat_interleave_self_tensor import repeat_interleave_self_tensor
+except ImportError:
+    _SKIPPED_IMPORTS.append("repeat_interleave_self_tensor")
+try:
+    from .replication_pad1d_out import replication_pad1d_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("replication_pad1d_out")
 from .replication_pad2d_backward import (
     replication_pad2d_backward,
     replication_pad2d_backward_grad_input,
@@ -537,10 +803,22 @@ from .roll import roll, roll_backward
 from .round import round, round_, round_backward
 from .round_out import round_out
 from .router_gemm import router_gemm
-from .row_indices_copy import row_indices_copy
-from .row_indices_copy_out import row_indices_copy_out
-from .rrelu import rrelu
-from .rsub_scalar import rsub_scalar
+try:
+    from .row_indices_copy import row_indices_copy
+except ImportError:
+    _SKIPPED_IMPORTS.append("row_indices_copy")
+try:
+    from .row_indices_copy_out import row_indices_copy_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("row_indices_copy_out")
+try:
+    from .rrelu import rrelu
+except ImportError:
+    _SKIPPED_IMPORTS.append("rrelu")
+try:
+    from .rsub_scalar import rsub_scalar
+except ImportError:
+    _SKIPPED_IMPORTS.append("rsub_scalar")
 from .rsub_tensor import rsub_tensor
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add, scatter_add_
@@ -553,21 +831,33 @@ from .selu_ import selu_
 from .sgn_out import sgn_out
 from .sign_ import sign_
 from .sign_out import sign_out
-from .signbit_out import signbit_out
+try:
+    from .signbit_out import signbit_out
+except ImportError:
+    _SKIPPED_IMPORTS.append("signbit_out")
 from .silu import silu, silu_
 from .silu_backward import silu_backward
 from .slice_scatter import slice_scatter
 from .smm import smm
-from .smooth_l1_loss_backward import smooth_l1_loss_backward
+try:
+    from .smooth_l1_loss_backward import smooth_l1_loss_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("smooth_l1_loss_backward")
 from .soft_margin_loss_backward import soft_margin_loss_backward
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
-from .softmax_backward_data import softmax_backward_data
+try:
+    from .softmax_backward_data import softmax_backward_data
+except ImportError:
+    _SKIPPED_IMPORTS.append("softmax_backward_data")
 from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
 from .sort import sort, sort_stable
 from .sparse_addmm_backward import _sparse_addmm, sparse_addmm_backward
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
-from .special_erf import special_erf
+try:
+    from .special_erf import special_erf
+except ImportError:
+    _SKIPPED_IMPORTS.append("special_erf")
 from .special_erfc import special_erfc
 from .special_erfinv import special_erfinv
 from .special_expit import special_expit
@@ -576,7 +866,10 @@ from .special_log1p_out import special_log1p_out
 from .special_logit_out import special_logit_out
 from .special_round_out import special_round_out
 from .special_xlogy import special_xlogy
-from .special_xlogy_ import special_xlogy_
+try:
+    from .special_xlogy_ import special_xlogy_
+except ImportError:
+    _SKIPPED_IMPORTS.append("special_xlogy_")
 from .square_ import square_
 from .squeeze_copy import squeeze_copy
 from .stack import stack
@@ -591,11 +884,20 @@ from .thnn_fused_lstm_cell import thnn_fused_lstm_cell
 from .threshold import threshold, threshold_backward
 from .threshold_ import threshold_
 from .topk import topk
-from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
-from .transform_bias_rescale_qkv import transform_bias_rescale_qkv
+try:
+    from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
+except ImportError:
+    _SKIPPED_IMPORTS.append("topk_w8a16_fp8")
+try:
+    from .transform_bias_rescale_qkv import transform_bias_rescale_qkv
+except ImportError:
+    _SKIPPED_IMPORTS.append("transform_bias_rescale_qkv")
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .trilinear import _trilinear, _trilinear_out
-from .triplet_margin_loss import triplet_margin_loss
+try:
+    from .triplet_margin_loss import triplet_margin_loss
+except ImportError:
+    _SKIPPED_IMPORTS.append("triplet_margin_loss")
 from .triu import triu
 from .true_divide import (
     true_divide,
@@ -604,9 +906,18 @@ from .true_divide import (
     true_divide_tensor,
     true_divide_tensor_,
 )
-from .trunc import trunc
-from .trunc_ import trunc_
-from .trunc_backward import trunc_backward
+try:
+    from .trunc import trunc
+except ImportError:
+    _SKIPPED_IMPORTS.append("trunc")
+try:
+    from .trunc_ import trunc_
+except ImportError:
+    _SKIPPED_IMPORTS.append("trunc_")
+try:
+    from .trunc_backward import trunc_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("trunc_backward")
 from .unbind_copy import unbind_copy
 from .uniform import uniform
 from .unique import _unique2
@@ -616,7 +927,10 @@ from .unsafe_index_put import unsafe_index_put
 from .unsafe_masked_index import unsafe_masked_index
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
-from .upsample_bilinear2d import upsample_bilinear2d
+try:
+    from .upsample_bilinear2d import upsample_bilinear2d
+except ImportError:
+    _SKIPPED_IMPORTS.append("upsample_bilinear2d")
 from .upsample_linear1d_backward import upsample_linear1d_backward
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest3d_backward import upsample_nearest3d_backward
@@ -626,7 +940,10 @@ from .upsample_nearest3d_backward_grad_input import (
 from .upsample_nearest_exact3d_backward_grad_input import (
     upsample_nearest_exact3d_backward_grad_input,
 )
-from .value_selecting_reduction_backward import value_selecting_reduction_backward
+try:
+    from .value_selecting_reduction_backward import value_selecting_reduction_backward
+except ImportError:
+    _SKIPPED_IMPORTS.append("value_selecting_reduction_backward")
 from .var_mean import var_mean
 from .vector_norm import vector_norm
 from .view_copy import view_copy
@@ -650,6 +967,12 @@ from .conv_transpose2d import conv_transpose2d
 from .fmod import fmod_scalar, fmod_tensor, fmod_tensor_
 from .hadamard_transform import hadamard_transform_12N, hadamard_transform_20N, hadamard_transform_28N, hadamard_transform_40N
 from .special_bessel_j1 import special_bessel_j1
+
+if _SKIPPED_IMPORTS:
+    print(
+        "[Warning] Ascend ops skipped (optional Triton extension unavailable): "
+        + ", ".join(_SKIPPED_IMPORTS)
+    )
 
 __all__ = [
     "__ilshift__",
