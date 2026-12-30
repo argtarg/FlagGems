@@ -524,8 +524,6 @@ def _attn_bwd_dq(
         mask = (offs_m < Q_CTX)[:, None] & (offs_n < KV_CTX)[None, :]
         # Autoregressive masking.
         if MASK:
-            # mask = (offs_m[:, None] >= offs_n[None, :])
-            # mask = (offs_m[:, None] >= offs_n[None, :]) & (offs_m < N_CTX)[:, None] & (offs_n < N_CTX)[None, :]
             mask &= offs_m[:, None] >= offs_n[None, :]
         p = tl.where(mask, p, 0.0)
         # Compute dP and dS.
@@ -560,6 +558,8 @@ def _attn_bwd(
     stride_d,  #
     kv_stride_z,
     kv_stride_h,  #
+    dk_stride_z,
+    dk_stride_h,  #
     H,  # query head num
     Q_CTX,  #
     KV_CTX,  #
@@ -2202,6 +2202,24 @@ def flash_attention_forward(
     else:
         non_null_window_right = -1
 
+    # Ascend-specific SWA normalization for non-square sequences.
+    # The shared mha_fwd disables a window side when it >= seqlen_k, but for
+    # non-square Q/K sequences the right window must be compared against
+    # seqlen_q (worst case is the first query row).  Disable SWA only when
+    # BOTH windows cover the entire attention matrix; otherwise keep SWA
+    # active so the kernel applies the sliding-window mask correctly.
+    seqlen_q = query.shape[1]
+    seqlen_k = key.shape[1]
+    skip_swa_disable = False
+    if non_null_window_left >= 0 or non_null_window_right >= 0:
+        left_full = non_null_window_left >= seqlen_k
+        right_full = non_null_window_right >= seqlen_q
+        if left_full and right_full:
+            non_null_window_left = -1
+            non_null_window_right = -1
+        else:
+            skip_swa_disable = True
+
     out = torch.empty_like(query)
     if cumulative_sequence_length_q is not None:
         out, q, k, v, lse, philox_seed, philox_offset, p = mha_varlan_fwd(
@@ -2242,6 +2260,7 @@ def flash_attention_forward(
             softcap,
             return_debug_mask,
             disable_splitkv=disable_splitkv,
+            skip_swa_disable=skip_swa_disable,
         )
 
     if HEAD_DIM_K != original_head_dim:

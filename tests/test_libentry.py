@@ -18,6 +18,7 @@ import importlib.util
 import inspect
 import multiprocessing
 import os
+import runpy
 import signal
 import sqlite3
 import sys
@@ -3035,6 +3036,25 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
         assert kernel.__name__ == expected_kernels[variant_name]
 
 
+_VLLM_LIBCACHE_WORKER = "_vllm_libcache_worker"
+_VLLM_LIBCACHE_READY_KEY = "_cache_ready"
+
+
+def _write_vllm_libcache_configs(cache_ready):
+    cache = libcache["test_vllm_operator"]
+    cache[(128, 256, "torch.float32")] = triton.Config({"TILE_SIZE": 64}, num_warps=4)
+    cache[(256, 512, "torch.float32")] = triton.Config({"TILE_SIZE": 128}, num_warps=8)
+    cache_ready.set()
+    while True:
+        time.sleep(0.1)
+
+
+if __name__ == _VLLM_LIBCACHE_WORKER:
+    # runpy inserts the Event into this worker's execution namespace.
+    worker_ready = globals()[_VLLM_LIBCACHE_READY_KEY]
+    _write_vllm_libcache_configs(worker_ready)
+
+
 @pytest.mark.skipif(
     flag_gems.vendor_name == "mthreads",
     reason="Issue #2826: Cannot re-initialize MUSA in forked subprocess",
@@ -3044,29 +3064,24 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
     reason="Issue #2827: It's not stable in full test though it's passed by single test",
 )
 def test_libcache_vllm_signal_scenario():
-    cache_ready = multiprocessing.Event()
-
-    def child_process():
-        cache = libcache["test_vllm_operator"]
-        cache[(128, 256, "torch.float32")] = triton.Config(
-            {"TILE_SIZE": 64}, num_warps=4
-        )
-        cache[(256, 512, "torch.float32")] = triton.Config(
-            {"TILE_SIZE": 128}, num_warps=8
-        )
-        cache_ready.set()
-        while True:
-            time.sleep(0.1)
-
     assert libcache.db_url.startswith("sqlite:///")
     cache_path = Path(libcache.db_url.removeprefix("sqlite:///"))
-    # Start child process
-    process = multiprocessing.Process(target=child_process)
+    ctx = multiprocessing.get_context()
+    cache_ready = ctx.Event()
+    # Load this module after the child starts so import-time locks can be cleaned up.
+    process = ctx.Process(
+        target=runpy.run_path,
+        args=(__file__,),
+        kwargs={
+            "run_name": _VLLM_LIBCACHE_WORKER,
+            "init_globals": {_VLLM_LIBCACHE_READY_KEY: cache_ready},
+        },
+    )
     process.start()
     try:
-        assert cache_ready.wait(timeout=10), (
-            "child process did not persist LibCache entries before timeout: "
-            f"exitcode={process.exitcode}"
+        assert cache_ready.wait(timeout=30), (
+            "child process did not finish writing LibCache entries before timeout "
+            f"(exitcode={process.exitcode})"
         )
         os.kill(process.pid, signal.SIGINT)
         process.join(timeout=5)

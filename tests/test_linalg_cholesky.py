@@ -29,24 +29,20 @@ from .accuracy_utils import _SKIP_FP64
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_linalg_cholesky(shape, dtype):
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     # Create a positive-definite matrix: A = B @ B^T + I
-    if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
-        pytest.skip("Issue #5253: Not supported")
-    if dtype == torch.float64 and not utils.fp64_is_supported:
-        pytest.skip("float64 is not supported by this device")
+    # Construct on CPU because NPU doesn't support float64 matmul.
     n = shape[-1]
-    B = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    A = (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+    B = torch.randn(shape, dtype=dtype, device="cpu")
+    A = B @ B.transpose(-2, -1) + torch.eye(n, dtype=dtype) * 0.1
+    A = A.to(flag_gems.device)
 
-    # For reference, convert to CPU and use torch.linalg.cholesky
-    ref_A = utils.to_reference(A)
-    ref_out = torch.linalg.cholesky(ref_A)
+    # Reference on CPU (NPU native cholesky crashes on edge cases).
+    ref_out = torch.linalg.cholesky(A.cpu()).to(flag_gems.device)
 
-    # For gems, use aten.linalg_cholesky with flag_gems
-    res_out = flag_gems.linalg_cholesky(A)
+    with flag_gems.use_gems():
+        res_out = torch.ops.aten.linalg_cholesky(A)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -58,24 +54,22 @@ def test_linalg_cholesky(shape, dtype):
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_linalg_cholesky_upper(shape, dtype):
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     # Test with upper=True
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
     if dtype == torch.float64 and not utils.fp64_is_supported:
         pytest.skip("float64 is not supported by this device")
     n = shape[-1]
-    B = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    A = (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+    B = torch.randn(shape, dtype=dtype, device="cpu")
+    A = B @ B.transpose(-2, -1) + torch.eye(n, dtype=dtype) * 0.1
+    A = A.to(flag_gems.device)
 
-    # For reference, convert to CPU and use torch.linalg.cholesky
-    ref_A = utils.to_reference(A)
-    ref_out = torch.linalg.cholesky(ref_A, upper=True)
+    ref_out = torch.linalg.cholesky(A.cpu(), upper=True).to(flag_gems.device)
 
-    # For gems, use aten.linalg_cholesky with flag_gems
-    res_out = flag_gems.linalg_cholesky(A, upper=True)
+    with flag_gems.use_gems():
+        res_out = torch.ops.aten.linalg_cholesky(A, upper=True)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -87,23 +81,21 @@ def test_linalg_cholesky_upper(shape, dtype):
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_linalg_cholesky_batch(shape, dtype):
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip("Currently, Ascend does not support float64.")
     # Create positive-definite matrices for batched input: A = B @ B^T + I
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
     if dtype == torch.float64 and not utils.fp64_is_supported:
         pytest.skip("float64 is not supported by this device")
     n = shape[-1]
-    B = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    A = (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+    B = torch.randn(shape, dtype=dtype, device="cpu")
+    A = B @ B.transpose(-2, -1) + torch.eye(n, dtype=dtype) * 0.1
+    A = A.to(flag_gems.device)
 
-    # For reference, convert to CPU and use torch.linalg.cholesky
-    ref_A = utils.to_reference(A)
-    ref_out = torch.linalg.cholesky(ref_A)
+    ref_out = torch.linalg.cholesky(A.cpu()).to(flag_gems.device)
 
-    # For gems, use aten.linalg_cholesky with flag_gems
-    res_out = flag_gems.linalg_cholesky(A)
+    with flag_gems.use_gems():
+        res_out = torch.ops.aten.linalg_cholesky(A)
 
     utils.gems_assert_close(res_out, ref_out, dtype)

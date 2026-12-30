@@ -46,6 +46,13 @@ except RuntimeError as te_import_error:
     raise
 
 
+def _pytorch_swiglu(input_tensor: torch.Tensor) -> torch.Tensor:
+    H = input_tensor.shape[-1] // 2
+    x_a = input_tensor[..., :H]
+    x_b = input_tensor[..., H:]
+    return torch.nn.functional.silu(x_a) * x_b
+
+
 def generate_input(
     shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
@@ -98,12 +105,10 @@ def test_swiglu(shape: tuple[int, ...], dtype: torch.dtype):
             ref_out = TE_OP(input_tensor, quantizer=None)
         ref_out = utils.to_reference(ref_out.to(device))
     else:
-        # TransformerEngine is unavailable (e.g. on Ascend), so the golden is
-        # the torch reference: silu on the first half times the second half.
-        x1, x2 = input_tensor.float().chunk(2, dim=-1)
-        ref_out = utils.to_reference(torch.nn.functional.silu(x1) * x2)
+        ref_out = utils.to_reference(_pytorch_swiglu(input_tensor))
 
-    res_out = flag_gems.swiglu(input_tensor, quantizer=None)
+    with flag_gems.use_gems():
+        res_out = flag_gems.swiglu(input_tensor, quantizer=None)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 

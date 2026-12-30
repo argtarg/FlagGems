@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -12,6 +14,23 @@ from .accuracy_utils import (
 
 DIMS_LIST = [0, 1, [0, 1], [1, 0]]
 KEEPDIM_DIMS = list(zip([True, False] * 2, DIMS_LIST))
+
+
+def _norm_ref_inp(inp):
+    ref_inp = to_reference(inp)
+    if ref_inp.is_floating_point():
+        ref_inp = ref_inp.to(torch.float64)
+    return ref_inp
+
+
+def _get_reduce_dim(shape, dim):
+    if dim is None:
+        return math.prod(shape)
+    dims = dim if isinstance(dim, (list, tuple)) else [dim]
+    reduce_dim = 1
+    for d in dims:
+        reduce_dim *= shape[d % len(shape)]
+    return reduce_dim
 
 
 @pytest.mark.norm
@@ -32,7 +51,7 @@ def test_norm(shape, ord, dtype):
                 "reductions"
             )
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = to_reference(inp, True)
+    ref_inp = _norm_ref_inp(inp)
 
     # flag_gems.norm registers aten::norm.Scalar, so the reference is the
     # native kernel behind that overload (torch.norm is a composite that
@@ -40,7 +59,9 @@ def test_norm(shape, ord, dtype):
     ref_out = torch.ops.aten.norm.Scalar(ref_inp, ord)
     res_out = flag_gems.norm(inp, ord)
 
-    gems_assert_close(res_out, ref_out, dtype)
+    gems_assert_close(
+        res_out, ref_out, dtype, reduce_dim=_get_reduce_dim(shape, None)
+    )
 
 
 @pytest.mark.norm_scalar
@@ -60,12 +81,14 @@ def test_norm_scalar(shape, dtype):
                 "reductions"
             )
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = to_reference(inp, True)
+    ref_inp = _norm_ref_inp(inp)
 
     ref_out = torch.ops.aten.norm.Scalar(ref_inp)
     res_out = flag_gems.norm_scalar(inp)
 
-    gems_assert_close(res_out, ref_out, dtype)
+    gems_assert_close(
+        res_out, ref_out, dtype, reduce_dim=_get_reduce_dim(shape, None)
+    )
 
 
 @pytest.mark.norm_scalaropt_dim
@@ -92,10 +115,11 @@ def test_norm_scalaropt_dim(shape, ord, dim, keepdim, dtype):
                 "reductions"
             )
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = to_reference(inp, True)
+    ref_inp = _norm_ref_inp(inp)
 
     # flag_gems.norm_scalaropt_dim registers aten::norm.ScalarOpt_dim.
     ref_out = torch.ops.aten.norm.ScalarOpt_dim(ref_inp, ord, dim, keepdim)
     res_out = flag_gems.norm_scalaropt_dim(inp, ord, dim, keepdim)
 
-    gems_assert_close(res_out, ref_out, dtype)
+    reduce_dim = _get_reduce_dim(shape, dim)
+    gems_assert_close(res_out, ref_out, dtype, reduce_dim=reduce_dim)

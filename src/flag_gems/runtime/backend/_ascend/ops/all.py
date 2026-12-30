@@ -75,8 +75,8 @@ def all_kernel_dim(
             col_mask = cols < N
             mask = row_mask & col_mask
 
-            a = tl.load(ninp + cols, mask, other=1.0)
-            _all = _all & (a != 0)
+            a = tl.load(ninp + cols, mask, other=0.0)
+            _all = _all & ((a != 0) | (cols >= N))
         all = tl.reduce(_all, axis=1, combine_fn=reduce_all)
         tl.store(nout, all[:, None], row_mask)
 

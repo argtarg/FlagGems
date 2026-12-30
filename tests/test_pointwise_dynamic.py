@@ -1014,6 +1014,10 @@ COMPLEX_DTYPES = [
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex dtype",
+)
 def test_complex_elementwise_tensor_tensor(dtype):
     if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
         pytest.skip("Issue #5253: Not supported")
@@ -1041,6 +1045,10 @@ def test_complex_elementwise_tensor_tensor(dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex dtype",
 )
 def test_complex_elementwise_tensor_scalar(dtype):
     if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
@@ -1080,6 +1088,10 @@ def test_complex_elementwise_tensor_scalar(dtype):
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex dtype",
+)
 def test_complex_elementwise_broadcast(dtype):
     if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
         pytest.skip("Issue #5253: Not supported")
@@ -1104,6 +1116,10 @@ def test_complex_elementwise_broadcast(dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex dtype",
 )
 def test_complex_elementwise_mixed_real_complex(dtype):
     if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
@@ -1131,6 +1147,10 @@ def test_complex_elementwise_mixed_real_complex(dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex dtype",
 )
 def test_complex_cross_tensor_tensor(dtype):
     if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
@@ -1167,6 +1187,10 @@ def test_complex_cross_tensor_tensor(dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex dtype",
 )
 def test_complex_cross_tensor_scalar(dtype):
     if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
@@ -1212,6 +1236,10 @@ def test_complex_cross_tensor_scalar(dtype):
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex dtype",
+)
 def test_complex_cross_broadcast(dtype):
     if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
         pytest.skip("Issue #5253: Not supported")
@@ -1246,6 +1274,10 @@ def test_complex_cross_broadcast(dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex dtype",
 )
 def test_complex_real_inputs_bypass(dtype):
     """When all inputs are real, complex-registered kernel should still work."""

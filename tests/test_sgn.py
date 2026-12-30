@@ -51,7 +51,7 @@ def _make_input(shape, dtype):
         return torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
     if dtype in utils.ALL_INT_DTYPES:
         return torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
-    if dtype == torch.complex32:
+    if dtype == torch.complex32 or dtype == torch.complex64:
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",

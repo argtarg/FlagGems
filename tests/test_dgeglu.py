@@ -83,6 +83,18 @@ if TE_OP is None:
     TE_OP = _reference_dgeglu
 
 
+def _dgeglu_pytorch(grad_output, input_tensor, quantizer=None):
+    H = input_tensor.shape[-1] // 2
+    x = input_tensor.to(torch.float32).requires_grad_(True)
+    a, b = x[..., :H], x[..., H:]
+    out = torch.nn.functional.gelu(a, approximate="tanh") * b
+    out.backward(grad_output.to(torch.float32))
+    return x.grad.to(input_tensor.dtype).detach()
+
+
+REF_OP = TE_OP if TE_OP is not None else _dgeglu_pytorch
+
+
 @pytest.mark.dgeglu
 @pytest.mark.parametrize("shape", utils.GLU_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -94,18 +106,8 @@ def test_dgeglu(shape, dtype):
     grad_output = torch.randn(
         tuple(grad_output_shape), dtype=dtype, device=flag_gems.device
     )
-
-    if flag_gems.vendor_name == "enflame":
-        # GCU has no fp64: torch silently promotes Double to Float on the
-        # device, so the fp64 reference must be built on CPU to stay exact.
-        ref_out = _reference_dgeglu(grad_output.cpu(), input_tensor.cpu())
-    elif flag_gems.vendor_name == "kunlunxin":
-        ref_out = _reference_dgeglu(
-            utils.to_reference(grad_output, True),
-            utils.to_reference(input_tensor, True),
-        )
-    else:
-        ref_out = utils.to_reference(TE_OP(grad_output, input_tensor, None))
-
-    res_out = flag_gems.dgeglu(grad_output, input_tensor)
+    ref_out = REF_OP(grad_output, input_tensor, None)
+    ref_out = utils.to_reference(ref_out)
+    with flag_gems.use_gems():
+        res_out = flag_gems.dgeglu(grad_output, input_tensor)
     utils.gems_assert_close(res_out, ref_out, dtype)

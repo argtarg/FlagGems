@@ -157,7 +157,7 @@ def test_embedding_bag_dense_backward(num_bags, embedding_dim, dtype):
         -1,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
 
 
 @pytest.mark.skipif(
@@ -229,7 +229,7 @@ def test_embedding_bag_dense_backward_with_weights(num_bags, embedding_dim, dtyp
         -1,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
 
 
 @pytest.mark.skipif(
@@ -273,10 +273,21 @@ def test_embedding_bag_dense_backward_mode_sum(num_bags, embedding_dim, dtype):
         device=flag_gems.device,
     )
 
-    # Forward pass with mode=1 (sum)
-    output, offset2bag, bag_size, maximum_indices = torch.ops.aten._embedding_bag(
-        weight, indices, offsets, False, 1, False, None, False, -1
-    )
+    if flag_gems.vendor_name == "ascend":
+        # Forward pass with mode=1 (sum)
+        output, _, _, _ = torch.ops.aten._embedding_bag(
+            weight, indices, offsets, False, 1, False, None, False, -1
+        )
+
+        # Build intermediates manually for backward
+        offset2bag, bag_size, maximum_indices = _build_bag_intermediates(
+            offsets, bag_sizes_list, num_samples, num_bags, flag_gems.device
+        )
+    else:
+        # Forward pass with mode=1 (sum)
+        output, offset2bag, bag_size, maximum_indices = torch.ops.aten._embedding_bag(
+            weight, indices, offsets, False, 1, False, None, False, -1
+        )
 
     # Compute backward
     grad = torch.randn_like(output)
@@ -307,4 +318,4 @@ def test_embedding_bag_dense_backward_mode_sum(num_bags, embedding_dim, dtype):
         -1,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)

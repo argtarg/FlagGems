@@ -80,20 +80,24 @@ if TE_OP is None:
     TE_OP = _reference_geglu
 
 
+def _geglu_pytorch(input_tensor, quantizer=None):
+    H = input_tensor.shape[-1] // 2
+    x = input_tensor.to(torch.float32)
+    a, b = x[..., :H], x[..., H:]
+    out = torch.nn.functional.gelu(a, approximate="tanh") * b
+    return out.to(input_tensor.dtype)
+
+
+REF_OP = TE_OP if TE_OP is not None else _geglu_pytorch
+
+
 @pytest.mark.geglu
 @pytest.mark.parametrize("shape", utils.GLU_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_geglu(shape, dtype):
     input_tensor = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    if flag_gems.vendor_name == "enflame":
-        # GCU has no fp64: torch silently promotes Double to Float on the
-        # device, so the fp64 reference must be built on CPU to stay exact.
-        ref_out = _reference_geglu(input_tensor.cpu())
-    elif flag_gems.vendor_name == "kunlunxin":
-        ref_out = TE_OP(input_tensor, None, None, TORCH_TO_TE_DTYPE[dtype])
-    else:
-        ref_out = TE_OP(input_tensor, None)
+    ref_out = REF_OP(input_tensor, None)
     ref_out = utils.to_reference(ref_out)
 
     res_out = flag_gems.geglu(input_tensor)

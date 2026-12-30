@@ -25,6 +25,7 @@ from flag_gems.runtime import device, torch_device_fn
 
 logger = logging.getLogger(__name__)
 
+MAX_GRID_SIZES = 65535
 
 # Gather-based backward: one program (grid-stride) handles a block of *input*
 # positions and sums every output position whose nearest-exact source is that
@@ -36,8 +37,7 @@ logger = logging.getLogger(__name__)
 def _upsample_nearest_exact2d_backward_kernel(
     grad_output_ptr,
     grad_input_ptr,
-    N,
-    C,
+    NC,
     OH,
     OW,
     IH,
@@ -56,7 +56,7 @@ def _upsample_nearest_exact2d_backward_kernel(
 
     in_per_nc = IH * IW
     tiles_per_nc = (in_per_nc + BLOCK_SIZE - 1) // BLOCK_SIZE
-    total_tiles = tiles_per_nc * N * C
+    total_tiles = tiles_per_nc * NC
 
     for tile in tl.range(pid, total_tiles, stride):
         nc = tile // tiles_per_nc
@@ -173,8 +173,7 @@ def _upsample_nearest_exact2d_backward(
         _upsample_nearest_exact2d_backward_kernel[grid](
             grad_output,
             grad_input,
-            N,
-            C,
+            NC,
             OH,
             OW,
             IH,

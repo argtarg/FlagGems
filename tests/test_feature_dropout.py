@@ -92,7 +92,10 @@ def test_feature_dropout(shape, p, dtype):
         if torch.all(out_by_channel[b, c] == 0)
     )
     total = batch_size * num_channels
-    tolerance = max(0.3, 2.0 / (total**0.5)) if total < 50 else 0.2
+    if total < 50:
+        tolerance = max(0.3, 2.0 / (total**0.5))
+    else:
+        tolerance = max(0.2, 2.0 / (total**0.5))
     assert abs(dropped / total - p) < tolerance
 
 

@@ -43,6 +43,7 @@ from .bmm import (
 )
 from .copy import copy as copy_tensor
 
+
 logger = logging.getLogger(__name__)
 EXPAND_CONFIG_FILENAME = str(
     Path(__file__).resolve().parent.parent / "mm_ascend_expand.yaml"
@@ -232,10 +233,8 @@ def mm_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
-    SPLIT_K: tl.constexpr,
     EVEN_K: tl.constexpr,
-    DIVISIBLE_M: tl.constexpr,
-    DIVISIBLE_N: tl.constexpr,
+    SPLIT_K: tl.constexpr = 1,
 ):
     grid_m = tl.cdiv(M, BLOCK_M)
     grid_n = tl.cdiv(N, BLOCK_N)
@@ -1546,4 +1545,60 @@ def mm_out(a, b, *, out):
     if not b.is_contiguous():
         b = b.contiguous()
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
-    return _launch_mm_gemm(a, b, out, group_m=8)
+    M, K = a.shape
+    _, N = b.shape
+    dot_out_dtype = tl.float32
+    grid = lambda META: (
+        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
+        META.get("SPLIT_K", 1),
+    )
+    with torch_device_fn.device(a.device):
+        mm_kernel[grid](
+            a,
+            b,
+            out,
+            M,
+            N,
+            K,
+            a.stride(0),
+            a.stride(1),
+            b.stride(0),
+            b.stride(1),
+            out.stride(0),
+            out.stride(1),
+            dot_out_dtype=dot_out_dtype,
+            GROUP_M=8,
+        )
+    return out
+
+def router_gemm(x, weight):
+    logger.debug("GEMS_ASCEND ROUTER_GEMM")
+    if x.stride(0) > 1 and x.stride(1) > 1:
+        x = x.contiguous()
+    M, K = x.shape
+    N = weight.shape[0]
+    c = torch.empty((M, N), device=x.device, dtype=torch.float32)
+    b = weight.t().contiguous()
+    dot_out_dtype = tl.float32
+    grid = lambda META: (
+        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
+        META.get("SPLIT_K", 1),
+    )
+    with torch_device_fn.device(x.device):
+        mm_kernel[grid](
+            x,
+            b,
+            c,
+            M,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            b.stride(0),
+            b.stride(1),
+            c.stride(0),
+            c.stride(1),
+            dot_out_dtype=dot_out_dtype,
+            GROUP_M=8,
+        )
+    return c

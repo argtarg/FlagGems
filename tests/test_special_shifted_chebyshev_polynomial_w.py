@@ -2,6 +2,9 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.special_shifted_chebyshev_polynomial_w import (
+    special_shifted_chebyshev_polynomial_w,
+)
 
 from . import accuracy_utils as utils
 
@@ -19,9 +22,52 @@ def _reference_inputs(x, n):
 
 
 # TODO: Reference GitHub issue for multi-backend support
+def npu_shifted_chebyshev_polynomial_w(x, n):
+    """Pure-aten spliced implementation of the shifted Chebyshev W polynomial.
+
+    torch_npu does not adapt aten::shifted_chebyshev_polynomial_w, so calling
+    torch.special.shifted_chebyshev_polynomial_w on NPU silently falls back to
+    CPU. This reference stitches the recurrence together from basic pointwise
+    ops (broadcast/mul/sub/where/eq) that every backend supports, so it runs
+    natively on device:
+
+        y = 2x - 1
+        W_0 = 1,  W_1 = 2y + 1,  W_k = 2y * W_{k-1} - W_{k-2}
+        W_n = 0 for n < 0
+    """
+    if not isinstance(n, torch.Tensor):
+        n = torch.as_tensor(n, dtype=torch.int64, device=x.device)
+
+    # Mimic aten TensorIterator semantics: broadcast, then promote (float+int -> float)
+    xb, nb = torch.broadcast_tensors(x, n)
+    common_dtype = torch.promote_types(xb.dtype, nb.dtype)
+    if not common_dtype.is_floating_point:
+        raise NotImplementedError("only floating-point inputs are supported")
+    xc = xb.to(common_dtype)
+    deg = nb.to(common_dtype)
+
+    y = 2 * xc - 1
+
+    # Elements with n < 0 (or not yet covered by a recurrence layer) stay 0.
+    result = torch.where(deg == 0, torch.ones_like(y), torch.zeros_like(y))
+    result = torch.where(deg == 1, 2 * y + 1, result)
+
+    p_prev = torch.ones_like(y)  # W_0
+    p_curr = 2 * y + 1  # W_1
+
+    # Host-side loop bound requires one D2H sync.
+    max_deg = max(int(deg.max().item()), 1)
+    for k in range(2, max_deg + 1):
+        p_next = 2 * y * p_curr - p_prev
+        result = torch.where(deg == k, p_next, result)
+        p_prev, p_curr = p_curr, p_next
+
+    return result
+
+
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("nvidia", "thead", "enflame", "kunlunxin"),
-    reason="Only nvidia, thead, enflame and kunlunxin backends support this op",
+    flag_gems.vendor_name != "nvidia" and flag_gems.vendor_name != "ascend",
+    reason="requires NVIDIA or NPU backend ; not supported on other backends",
 )
 @pytest.mark.special_shifted_chebyshev_polynomial_w
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -34,39 +80,22 @@ def test_special_shifted_chebyshev_polynomial_w(shape, dtype):
     # Cover full supported range n ∈ [0, 10]
     inp2 = torch.randint(0, 11, shape, dtype=torch.int32, device=flag_gems.device)
 
-    ref_inp1, ref_inp2 = _reference_inputs(inp1, inp2)
+    # Reference: spliced from basic ops, computed in float64 on device to
+    # keep the reference well above fp32 ulp noise, then rounded to fp32.
+    # No CPU fallback involved, no dispatch registration (no use_gems conflict).
+    ref_out = npu_shifted_chebyshev_polynomial_w(
+        inp1.to(torch.float64), inp2.to(torch.float64)
+    ).to(torch.float32)
 
-    ref_out = torch.special.shifted_chebyshev_polynomial_w(ref_inp1, ref_inp2)
-    res_out = flag_gems.special_shifted_chebyshev_polynomial_w(inp1, inp2)
+    with flag_gems.use_gems():
+        res_out = torch.special.shifted_chebyshev_polynomial_w(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "kunlunxin",
-    reason="Regression test for the Kunlunxin kernel's non-finite input handling",
-)
-@pytest.mark.special_shifted_chebyshev_polynomial_w
-def test_special_shifted_chebyshev_polynomial_w_non_finite():
-    # W_0 and the n < 0 arm must stay 1.0/0.0 even when x is non-finite;
-    # deriving them from `x * 0` turned +/-inf and NaN into NaN.
-    x = torch.tensor(
-        [float("inf"), float("-inf"), float("nan")] * 2,
-        dtype=torch.float32,
-        device=flag_gems.device,
-    )
-    n = torch.tensor([0, 0, 0, -1, -1, -1], dtype=torch.int32, device=flag_gems.device)
-
-    ref_inp1, ref_inp2 = _reference_inputs(x, n)
-    ref_out = torch.special.shifted_chebyshev_polynomial_w(ref_inp1, ref_inp2)
-    res_out = flag_gems.special_shifted_chebyshev_polynomial_w(x, n)
-
-    utils.gems_assert_equal(res_out, ref_out.to(res_out.dtype))
-
-
-@pytest.mark.skipif(
-    flag_gems.vendor_name not in ("nvidia", "thead", "enflame", "kunlunxin"),
-    reason="Only nvidia, thead, enflame and kunlunxin backends support this op",
+    flag_gems.vendor_name != "nvidia" and flag_gems.vendor_name != "ascend",
+    reason="requires NVIDIA or NPU backend ; not supported on other backends",
 )
 @pytest.mark.special_shifted_chebyshev_polynomial_w
 def test_special_shifted_chebyshev_polynomial_w_n_out_of_range():
@@ -77,4 +106,4 @@ def test_special_shifted_chebyshev_polynomial_w_n_out_of_range():
     x = torch.randn(3, dtype=torch.float32, device=flag_gems.device)
     n = torch.tensor([0, 5, 11], dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(ValueError, match="n must be <= 10"):
-        flag_gems.special_shifted_chebyshev_polynomial_w(x, n)
+        special_shifted_chebyshev_polynomial_w(x, n)

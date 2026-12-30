@@ -55,9 +55,7 @@ def _copy_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 
 def _launch_fix_kernel(x: torch.Tensor, out: torch.Tensor, block_size: int = 1024):
-    assert (
-        x.device.type == device.name and out.device.type == device.name
-    ), f"Input and output must be on the {device.name} device"
+
     assert (
         x.numel() == out.numel()
     ), "Input and output must have the same number of elements"

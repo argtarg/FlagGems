@@ -26,7 +26,7 @@ from .torch_src.sparse_mla_fwd import (
 )
 
 try:
-    from ..accuracy_utils import gems_assert_close, init_seed, to_reference
+    from ...accuracy_utils import gems_assert_close, init_seed, to_reference
 except ImportError:
     # Accuracy check function
     def gems_assert_close(
@@ -237,7 +237,6 @@ def test_sparse_mla_forward_edge_cases(config):
 
 
 # Device compatibility test
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 @pytest.mark.sparse_mla_fwd_interface
 def test_sparse_mla_device_compatibility():
     """Test device compatibility"""

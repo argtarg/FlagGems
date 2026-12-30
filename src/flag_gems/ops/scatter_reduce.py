@@ -2988,7 +2988,7 @@ def _scatter_reduce_forward_impl(
                     out_ncols,
                     dim_2d,
                     use_mask,
-                    use_claim,
+                    bisheng_options='-mllvm --cce-enable-dynamic-misched=true'
                 )
             else:
                 scatter_reduce_sum_kernel[grid](
@@ -3025,6 +3025,7 @@ def _scatter_reduce_forward_impl(
                     out_strides_p[2],
                     out_strides_p[3],
                     out_strides_p[4],
+                    bisheng_options='-mllvm --cce-enable-dynamic-misched=true'
                 )
         elif reduce == "prod":
             if use_2d:
@@ -3045,8 +3046,7 @@ def _scatter_reduce_forward_impl(
                     out_ncols,
                     dim_2d,
                     use_mask,
-                    use_claim,
-                    use_product_lock,
+                    bisheng_options='-mllvm --cce-enable-dynamic-misched=true'
                 )
             else:
                 scatter_reduce_prod_kernel[prod_grid](
@@ -3086,6 +3086,7 @@ def _scatter_reduce_forward_impl(
                     out_strides_p[2],
                     out_strides_p[3],
                     out_strides_p[4],
+                    bisheng_options='-mllvm --cce-enable-dynamic-misched=true'
                 )
         elif reduce == "mean":
             if use_2d:
@@ -3105,7 +3106,7 @@ def _scatter_reduce_forward_impl(
                     out_ncols,
                     dim_2d,
                     use_mask,
-                    use_claim,
+                    bisheng_options='-mllvm --cce-enable-dynamic-misched=true'
                 )
             else:
                 scatter_reduce_mean_kernel[grid](
@@ -3143,6 +3144,7 @@ def _scatter_reduce_forward_impl(
                     out_strides_p[2],
                     out_strides_p[3],
                     out_strides_p[4],
+                    bisheng_options='-mllvm --cce-enable-dynamic-misched=true'
                 )
             has_contributions = count > 0
             count = torch.clamp(count, min=1.0)
@@ -3167,7 +3169,7 @@ def _scatter_reduce_forward_impl(
                     reduce == "amax",
                     use_mask,
                     use_cas,
-                    PROPAGATE_MIN_NAN=flag_gems.vendor_name == "thead",
+                    bisheng_options='-mllvm --cce-enable-dynamic-misched=true'
                 )
             else:
                 scatter_reduce_amax_kernel[grid](
@@ -3204,7 +3206,7 @@ def _scatter_reduce_forward_impl(
                     out_strides_p[2],
                     out_strides_p[3],
                     out_strides_p[4],
-                    PROPAGATE_MIN_NAN=flag_gems.vendor_name == "thead",
+                    bisheng_options='-mllvm --cce-enable-dynamic-misched=true'
                 )
     if use_mask and reduce != "mean":
         unreduced = reduced_mask == 0

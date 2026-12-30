@@ -24,6 +24,9 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+IS_ASCEND = flag_gems.vendor_name == "ascend"
+
+
 @pytest.mark.div_tensor_mode
 @pytest.mark.div_tensor_mode_
 @pytest.mark.skipif(
@@ -254,6 +257,9 @@ def _skip_ascend_float_floor(rounding_mode, dtype):
 @pytest.mark.div_tensor_mode
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
+@pytest.mark.skipif(
+    IS_ASCEND, reason="Currently, Ascend does not support the high-precision version."
+)
 def test_div_tensor_mode_float(shape, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     if (
@@ -300,6 +306,9 @@ def test_div_tensor_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.div_tensor_mode_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
+@pytest.mark.skipif(
+    IS_ASCEND, reason="Currently, Ascend does not support the high-precision version."
+)
 def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     if (
@@ -807,6 +816,9 @@ ROUNDING_MODES = ["trunc", "floor"]
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    IS_ASCEND, reason="Currently, Ascend does not support the high-precision version."
+)
 def test_div_mode_tensor(shape, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Tensor_mode: div_mode(Tensor, Tensor, rounding_mode=...)
@@ -855,6 +867,9 @@ def test_div_mode_tensor(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    IS_ASCEND, reason="Currently, Ascend does not support the high-precision version."
+)
 def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Scalar_mode: div_mode(Tensor, scalar, rounding_mode=...)
@@ -903,6 +918,9 @@ def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    IS_ASCEND, reason="Currently, Ascend does not support the high-precision version."
+)
 def test_div_mode_tensor_(shape, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Tensor_mode: div_mode_(Tensor, Tensor, rounding_mode=...)
@@ -962,6 +980,9 @@ def test_div_mode_tensor_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    IS_ASCEND, reason="Currently, Ascend does not support the high-precision version."
+)
 def test_div_mode_scalar_(shape, scalar, rounding_mode, dtype):
     _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Scalar_mode: div_mode_(Tensor, scalar, rounding_mode=...)

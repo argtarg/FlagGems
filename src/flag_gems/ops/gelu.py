@@ -40,9 +40,7 @@ def gelu_none(x):
 @triton.jit
 def gelu_tanh(x):
     x_fp32 = x.to(tl.float32)
-    output = (
-        0.5 * x * (1 + tanh(x_fp32 * 0.79788456 * (1 + 0.044715 * pow(x_fp32, 2.0))))
-    )
+    output = 0.5 * x * (1 + tanh(x_fp32 * 0.79788456 * (1 + 0.044715 * pow(x_fp32, 2.0))))
     return output
 
 
@@ -68,7 +66,7 @@ def gelu_backward_tanh(x, dy):
     # 0.79788456 = math.sqrt(2 / math.pi)
     tanh_out = tanh(0.79788456 * x_fp32 * (1 + 0.044715 * pow(x_fp32, 2.0)))
     dydx = 0.5 * x_fp32 * (
-        (1 - pow(tanh_out, 2.0)) * (0.79788456 + 0.1070322243 * pow(x_fp32, 2.0))
+        (1 - pow(tanh_out, 2)) * (0.79788456 + 0.1070322243 * pow(x_fp32, 2.0))
     ) + 0.5 * (1 + tanh_out)
     dx = dydx * dy
     return dx

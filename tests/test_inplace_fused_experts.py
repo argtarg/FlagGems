@@ -99,6 +99,10 @@ def test_inplace_fused_experts_accuracy(config, dtype):
     _skip_unsupported_enflame_config(config)
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flag_gems.device
+    if flag_gems.vendor_name == "ascend":
+        # Release cached blocks from previous parametrizations; the 256-expert
+        # DeepSeek weights alone need ~21 GiB and fragmented cache causes OOM.
+        torch.npu.empty_cache()
 
     torch.manual_seed(0)
 
@@ -149,6 +153,10 @@ def test_inplace_fused_experts_matches_outplace(config, dtype):
     _skip_unsupported_enflame_config(config)
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flag_gems.device
+    if flag_gems.vendor_name == "ascend":
+        # See accuracy test: avoid OOM from fragmented cached blocks left over
+        # by earlier parametrizations before allocating large MoE weights.
+        torch.npu.empty_cache()
 
     torch.manual_seed(0)
 

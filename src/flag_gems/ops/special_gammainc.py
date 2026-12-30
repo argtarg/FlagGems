@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,8 @@ def special_gammainc_func(a, x):
     for i in range(1, 200):
         term = term * x_f32 / (a_f32 + tl.cast(i, tl.float32))
         series_sum = series_sum + term
+        # if tl.abs(term) < tl.abs(series_sum) * 1e-10:
+        #     break
 
     # Divide by Gamma(a) to get the regularized value P(a, x)
     log_gamma_a = tl_extra_shim.lgamma(a_f32)
@@ -100,7 +103,16 @@ def special_gammainc_func(a, x):
 
 def special_gammainc(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
     logger.debug("GEMS SPECIAL_GAMMAINC")
+    if a.device.type != flag_gems.device:
+        raise ValueError(
+            f"gammainc: first input tensor must be on {flag_gems.device} device"
+        )
+    if x.device.type != flag_gems.device:
+        raise ValueError(
+            f"gammainc: second input tensor must be on {flag_gems.device} device"
+        )
+
     if out is None:
-        return special_gammainc_func(a, x)
-    special_gammainc_func(a, x, out0=out)
+        out = torch.empty_like(a)
+    _launch_gammainc(out, a, x)
     return out

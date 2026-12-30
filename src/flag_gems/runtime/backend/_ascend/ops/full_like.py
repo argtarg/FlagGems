@@ -88,12 +88,13 @@ def full_like(
     BLOCK_SIZE = min(triton.next_power_of_2(math.ceil(math.sqrt(N))), 2048)
     SUBBLOCK_SIZE = min(8192, BLOCK_SIZE)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
-    with torch_device_fn.device(out.device):
+    SUBBLOCK_SIZE = min(8192, BLOCK_SIZE)
+    with torch_device_fn.device(x.device):
         full_kernel[grid_fn](
             out,
             N,
-            kernel_fill_value,
+            fill_value,
             BLOCK_SIZE=BLOCK_SIZE,
-            SUBBLOCK_SIZE=SUBBLOCK_SIZE,
+            SUBBLOCK_SIZE=SUBBLOCK_SIZE
         )
     return out

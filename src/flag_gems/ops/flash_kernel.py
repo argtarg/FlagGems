@@ -16,7 +16,10 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import device as _runtime_device
 from flag_gems.utils import libentry, tl_extra_shim
+
+_IS_ASCEND = _runtime_device.vendor_name == "ascend"
 
 
 @triton.jit
@@ -225,6 +228,14 @@ def apply_softcap(S, softcap, is_softcap: tl.constexpr):
 
 
 def block_m_splitkv_heuristic(headdim):
+    # Ascend NPU: reduce BLOCK_M to avoid UB overflow
+    # headdim>=192: BLOCK_K=256, Q:[BM,256] f16 + acc_:[BM,256] f32 dominate UB
+    # headdim>=128: BLOCK_K=128, still need BM<=64 to fit UB
+    if _IS_ASCEND:
+        if headdim >= 192:
+            return 32
+        if headdim >= 128:
+            return 64
     return 128 if headdim <= 128 else 64
 
 
@@ -241,6 +252,11 @@ def is_even_mn(M, N, BM, BN, WL, WR):
 
 
 def block_m_splitkv_heuristic_spec_args(args):
+    if _IS_ASCEND:
+        if args["d"] >= 192:
+            return 32
+        if args["d"] >= 128:
+            return 64
     return 128 if args["d"] <= 128 else 64
 
 
@@ -249,9 +265,15 @@ def block_n_splitkv_heuristic_spec_args(args):
 
 
 def is_even_mn_spec_args(args):
+    # Compute BLOCK_M/BLOCK_N locally instead of reading from args.
+    # On NPU (triton-ascend), @triton.heuristics evaluates each value
+    # independently, so BLOCK_M/BLOCK_N set by other heuristics are not
+    # available here.
+    bm = block_m_splitkv_heuristic_spec_args(args)
+    bn = block_n_splitkv_heuristic_spec_args(args)
     if (
-        args["seqlen_q"] % args["BLOCK_M"] == 0
-        and args["seqlen_k"] % args["BLOCK_N"] == 0
+        args["seqlen_q"] % bm == 0
+        and args["seqlen_k"] % bn == 0
     ):
         if (
             args["seqlen_q"] % args["seqlen_k"] == 0
@@ -259,10 +281,10 @@ def is_even_mn_spec_args(args):
         ):
             if (
                 args["window_size_left"] == -1
-                or args["window_size_left"] % args["BLOCK_N"] == 0
+                or args["window_size_left"] % bn == 0
             ) and (
                 args["window_size_right"] == -1
-                or args["window_size_right"] % args["BLOCK_N"] == 0
+                or args["window_size_right"] % bn == 0
             ):
                 return True
     return False
@@ -279,38 +301,101 @@ def keep(cfg, must_keep=None):
     )
 
 
+# Ascend NPU: the yaml attention configs use BLOCK_N=64 which doesn't pass the
+# keep filter ((128,32,4),(128,128,8)). Add BLOCK_N=32 configs with num_stages=1
+# (UB-safe) so flash_fwd_kernel has valid configs on Ascend.
+# BLOCK_M=32 is needed for HEAD_DIM=192 + softcap where BLOCK_M=64 overflows UB.
+_ASCEND_FWD_CONFIGS = (
+    [
+        triton.Config(
+            {"BLOCK_M": BM, "BLOCK_N": 32, "PRE_LOAD_V": 0},
+            num_stages=1,
+            num_warps=4,
+        )
+        for BM in [32, 64, 128]
+    ]
+    if _IS_ASCEND
+    else []
+)
+
+_fwd_must_keep = _ASCEND_FWD_CONFIGS if _IS_ASCEND else None
+_fwd_configs = runtime.get_tuned_config("attention")
+if _IS_ASCEND:
+    _fwd_configs = list(_fwd_configs) + _ASCEND_FWD_CONFIGS
+
+
 def prune_fwd_configs(configs, nargs, **kwargs):
     is_dropout = nargs["is_dropout"]
-    if is_dropout:
-        return list(
-            filter(lambda cfg: cfg.num_warps == 4 and cfg.num_stages < 4, configs)
+    is_softcap = nargs["is_softcap"]
+    seqlen_q = nargs["seqlen_q"]
+    seqlen_k = nargs["seqlen_k"]
+    window_size_left = nargs["window_size_left"]
+    window_size_right = nargs["window_size_right"]
+    d = nargs["d"]
+
+    pruned = []
+    for cfg in configs:
+        if is_dropout and not (cfg.num_warps == 4 and cfg.num_stages < 4):
+            continue
+        # On Ascend, filter BLOCK_M=128 when HEAD_DIM > 128 to avoid UB overflow.
+        if _IS_ASCEND and d > 128 and cfg.kwargs["BLOCK_M"] == 128:
+            continue
+        # On Ascend, BLOCK_M=64 with HEAD_DIM=192 + softcap overflows UB
+        # (softcap clamp code adds extra temporary buffers). Fall back to
+        # BLOCK_M=32 which fits within the 2031616-bit UB limit.
+        if _IS_ASCEND and d > 128 and is_softcap and cfg.kwargs["BLOCK_M"] == 64:
+            continue
+        # Inject IS_EVEN_MN from config's BLOCK_M/BLOCK_N.
+        # On NPU (triton-ascend), @triton.heuristics runs before autotune
+        # config selection, so BLOCK_M/BLOCK_N are not available in heuristic
+        # args. Compute here where each config's kwargs are available.
+        bm = cfg.kwargs["BLOCK_M"]
+        bn = cfg.kwargs["BLOCK_N"]
+        cfg.kwargs["IS_EVEN_MN"] = is_even_mn(
+            seqlen_q, seqlen_k, bm, bn, window_size_left, window_size_right
         )
-    else:
-        return configs
+        pruned.append(cfg)
+    return pruned
 
 
 def flash_fwd_kernel_heur_block_k(args):
     return triton.next_power_of_2(args["d"])
 
 
+# On Ascend, extend the autotune key with additional parameters that affect
+# config validity or IS_EVEN_MN correctness:
+#   - seqlen_q / seqlen_k: prune_fwd_configs injects IS_EVEN_MN into config
+#     kwargs based on these values.  Without them in the key, the cache reuses
+#     a stale IS_EVEN_MN from the first call, causing incorrect boundary-check
+#     elision for subsequent calls with different sequence lengths.
+#   - is_softcap / softcap: configs that compile without softcap (or with one
+#     softcap value) may exceed UB limits when the softcap clamp code path is
+#     active (or with a different value).  Separating the key ensures each
+#     path gets independently tuned, compilable configs.
+#   - is_causal: causal masking adds extra code that can push certain configs
+#     over UB limits.  Separate tuning per causal mode avoids this.
+_fwd_autotune_key = (
+    ["d", "is_dropout", "seqlen_q", "seqlen_k", "is_softcap", "softcap", "is_causal"]
+    if _IS_ASCEND
+    else ["d", "is_dropout"]
+)
+
+
 @libentry()
 @triton.autotune(
-    configs=list(filter(keep, runtime.get_tuned_config("attention"))),
+    configs=list(
+        filter(
+            lambda cfg: keep(cfg, must_keep=_fwd_must_keep),
+            _fwd_configs,
+        )
+    ),
     prune_configs_by={"early_config_prune": prune_fwd_configs},
-    key=["d", "is_dropout"],
+    key=_fwd_autotune_key,
 )
 @triton.heuristics(
     values={
         "BLOCK_K": flash_fwd_kernel_heur_block_k,
         "PRE_LOAD_V": lambda args: False,
-        "IS_EVEN_MN": lambda args: is_even_mn(
-            args["seqlen_q"],
-            args["seqlen_k"],
-            args["BLOCK_M"],
-            args["BLOCK_N"],
-            args["window_size_left"],
-            args["window_size_right"],
-        ),
     }
 )
 @triton.jit(
@@ -772,17 +857,6 @@ def flash_fwd_splitkv_kernel_heur_num_warps(args):
 
 
 @libentry()
-@triton.heuristics(
-    values={
-        "BLOCK_M": block_m_splitkv_heuristic_spec_args,
-        "BLOCK_N": block_n_splitkv_heuristic_spec_args,
-        "BLOCK_K": flash_fwd_splitkv_kernel_heur_block_k,
-        "num_warps": flash_fwd_splitkv_kernel_heur_num_warps,
-        "num_stages": lambda args: 3,
-        "PRE_LOAD_V": lambda args: True,
-        "IS_EVEN_MN": is_even_mn_spec_args,
-    }
-)
 @triton.jit(
     do_not_specialize=["seqlen_q", "seqlen_k", "seqlen_q_rounded", "seqlen_k_rounded"]
 )
@@ -951,7 +1025,7 @@ def flash_fwd_splitkv_kernel(
                         cache_modifier=".cg",
                         other=0.0,
                     )
-            S = tl.dot(Q, K)
+            S = tl.dot(Q, K, out_dtype=tl.float32)
             S = apply_softcap(S, softcap, is_softcap)
             col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
             row_idx = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -985,7 +1059,7 @@ def flash_fwd_splitkv_kernel(
                         other=0.0,
                     )
             P = P.to(v_ptr.type.element_ty)
-            acc_ = tl.dot(P, V, acc_)
+            acc_ = tl.dot(P, V, acc_, out_dtype=tl.float32)
     else:
         for n_block in tl.range(split_block_min, min(split_block_max, n_block_max)):
             kv_off = n_block * BLOCK_N * k_row_stride
@@ -1018,7 +1092,7 @@ def flash_fwd_splitkv_kernel(
                         other=0.0,
                     )
 
-            S = tl.dot(Q, K)
+            S = tl.dot(Q, K, out_dtype=tl.float32)
             S = apply_softcap(S, softcap, is_softcap)
             S = apply_alibi(
                 S,
@@ -1067,7 +1141,7 @@ def flash_fwd_splitkv_kernel(
                         other=0.0,
                     )
             P = P.to(v_ptr.type.element_ty)
-            acc_ = tl.dot(P, V, acc_)
+            acc_ = tl.dot(P, V, acc_, out_dtype=tl.float32)
 
     # LSE
     lse = tl.where(
@@ -1247,21 +1321,26 @@ def load_from_kvcache(
         k_page_stride,
         boundary_check,
     )
-    k_offset = tl.arange(0, BLOCK_K)[:, None] + cache_offset[None, :]
-    v_offset = tl.arange(0, BLOCK_K)[None, :] + cache_offset[:, None]
+    # Load K first, then V: compute k_offset, load bK, then compute v_offset.
+    # This prevents k_offset [BLOCK_K, BLOCK_N] and v_offset [BLOCK_N, BLOCK_K]
+    # (both int64) from coexisting in UB, halving peak offset memory.
     if d == BLOCK_K:
+        k_offset = tl.arange(0, BLOCK_K)[:, None] + cache_offset[None, :]
         bK_mask = virtual_index[None, :] < max_virtual_index[None, :]
-        bV_mask = virtual_index[:, None] < max_virtual_index[:, None]
         bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
+        v_offset = tl.arange(0, BLOCK_K)[None, :] + cache_offset[:, None]
+        bV_mask = virtual_index[:, None] < max_virtual_index[:, None]
         bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
     else:
+        k_offset = tl.arange(0, BLOCK_K)[:, None] + cache_offset[None, :]
         bK_mask = (tl.arange(0, BLOCK_K)[:, None] < d) & (
             virtual_index[None, :] < max_virtual_index[None, :]
         )
+        bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
+        v_offset = tl.arange(0, BLOCK_K)[None, :] + cache_offset[:, None]
         bV_mask = (tl.arange(0, BLOCK_K)[None, :] < d) & (
             virtual_index[:, None] < max_virtual_index[:, None]
         )
-        bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
         bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
     return bK, bV
 
